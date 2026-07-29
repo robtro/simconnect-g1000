@@ -120,11 +120,11 @@ type simConnect struct {
 	handle uintptr
 	dll    *syscall.LazyDLL
 
-	open                 *syscall.LazyProc
-	closeProc            *syscall.LazyProc
-	addToDataDefinition  *syscall.LazyProc
-	requestDataOnObject  *syscall.LazyProc
-	getNextDispatch      *syscall.LazyProc
+	open                *syscall.LazyProc
+	closeProc           *syscall.LazyProc
+	addToDataDefinition *syscall.LazyProc
+	requestDataOnObject *syscall.LazyProc
+	getNextDispatch     *syscall.LazyProc
 }
 
 func dial(appName string) (*simConnect, error) {
@@ -282,7 +282,7 @@ func norm360(d float64) float64 {
 func main() {
 	to := flag.String("to", "", "send to one address instead of broadcasting")
 	port := flag.Int("port", 49002, "UDP port")
-	rate := flag.Float64("rate", 10, "packets per second")
+	rate := flag.Float64("rate", 30, "maximum packets per second (0 = uncapped)")
 	suffix := flag.String("suffix", "MSFS", "source suffix on each sentence tag")
 	dump := flag.Bool("dump", false, "print every value once and exit")
 	watch := flag.Bool("watch", false, "print values continuously, send nothing")
@@ -325,39 +325,46 @@ func main() {
 	if *dump || *watch {
 		fmt.Println("Reading. Ctrl-C to stop.")
 	} else if *to == "" {
-		fmt.Printf("Broadcasting on UDP %d at %.0f Hz.\n", *port, *rate)
+		fmt.Printf("Broadcasting on UDP %d, up to %.0f Hz.\n", *port, *rate)
 		fmt.Println("Every device on this network running the app will pick it up.")
 	} else {
-		fmt.Printf("Sending to %s:%d at %.0f Hz.\n", dest, *port, *rate)
+		fmt.Printf("Sending to %s:%d, up to %.0f Hz.\n", dest, *port, *rate)
 	}
 	fmt.Println("Ctrl-C to stop.")
 	fmt.Println()
 
-	interval := time.Duration(float64(time.Second) / *rate)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	// Send when the simulator delivers, not on a fixed tick.
+	//
+	// SimConnect is asked for SIM_FRAME data, so it produces samples at the
+	// simulator's frame rate — 30 to 60 a second and often more. The first
+	// version of this loop ticked at a fixed 10 Hz and threw the rest away,
+	// which put a hard 100 ms staircase on everything downstream no matter how
+	// good the receiver was. Now every sample goes out as it arrives, with only
+	// a cap to stop a very high frame rate flooding the network.
+	minInterval := time.Duration(0)
+	if *rate > 0 {
+		minInterval = time.Duration(float64(time.Second) / *rate)
+	}
 
-	var latest []float64
-	sent := 0
+	var lastSend time.Time
+	sent, received := 0, 0
 	lastReport := time.Now()
+	var latest []float64
 
-	for range ticker.C {
-		// Drain everything queued; keep the newest.
-		for {
-			values, err := sc.poll()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				pause()
-				return
-			}
-			if values == nil {
-				break
-			}
-			latest = values
+	for {
+		values, err := sc.poll()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			pause()
+			return
 		}
-		if latest == nil {
+		if values == nil {
+			// Nothing pending. Sleep briefly rather than spinning a core.
+			time.Sleep(500 * time.Microsecond)
 			continue
 		}
+		latest = values
+		received++
 
 		if *dump || *watch {
 			printValues(latest)
@@ -368,14 +375,22 @@ func main() {
 			continue
 		}
 
+		now := time.Now()
+		if now.Sub(lastSend) < minInterval {
+			continue
+		}
 		conn.Write([]byte(sentences(latest, *suffix)))
+		lastSend = now
 		sent++
 
-		if time.Since(lastReport) >= 2*time.Second {
-			fmt.Printf("  %6d sent   IAS %5.1f   ALT %6.0f   VS %+5.0f   pitch %+5.1f   bank %+5.1f\n",
-				sent, latest[iIASKt], latest[iIndicatedAltFt], latest[iVSFpm],
+		if now.Sub(lastReport) >= 2*time.Second {
+			elapsed := now.Sub(lastReport).Seconds()
+			fmt.Printf("  %5.0f/s from sim   %5.0f/s sent   IAS %5.1f   ALT %6.0f   VS %+5.0f   pitch %+5.1f   bank %+5.1f\n",
+				float64(received)/elapsed, float64(sent)/elapsed,
+				latest[iIASKt], latest[iIndicatedAltFt], latest[iVSFpm],
 				latest[iPitchDeg], latest[iBankDeg])
-			lastReport = time.Now()
+			received, sent = 0, 0
+			lastReport = now
 		}
 	}
 }

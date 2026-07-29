@@ -78,6 +78,18 @@ var simvars = []simvar{
 	{"AMBIENT TEMPERATURE", "celsius", 1, ""},
 	{"TURN COORDINATOR BALL", "position", 1 / 127.0, "slip/skid, -127..127 → g-ish"},
 	{"AIRSPEED TRUE", "knots", 1, "the Guide puts TAS below the airspeed indicator"},
+	// Engine indication — the EIS pane.
+	{"GENERAL ENG RPM:1", "rpm", 1, ""},
+	{"ENG FUEL FLOW GPH:1", "gallons per hour", 1, ""},
+	{"GENERAL ENG OIL PRESSURE:1", "psi", 1, ""},
+	{"GENERAL ENG OIL TEMPERATURE:1", "fahrenheit", 1, ""},
+	{"GENERAL ENG EXHAUST GAS TEMPERATURE:1", "fahrenheit", 1, ""},
+	{"SUCTION PRESSURE", "inHg", 1, "vacuum"},
+	{"FUEL LEFT QUANTITY", "gallons", 1, ""},
+	{"FUEL RIGHT QUANTITY", "gallons", 1, ""},
+	{"ELECTRICAL MAIN BUS VOLTAGE", "volts", 1, ""},
+	{"ELECTRICAL BATTERY LOAD", "amperes", 1, ""},
+	{"GENERAL ENG ELAPSED TIME:1", "hours", 1, ""},
 }
 
 // Indices into the decoded values, named so the sentence builder reads clearly.
@@ -97,6 +109,17 @@ const (
 	iOATC
 	iBall
 	iTASKt
+	iRPM
+	iFuelFlow
+	iOilPress
+	iOilTemp
+	iEGT
+	iVacuum
+	iFuelLeft
+	iFuelRight
+	iVolts
+	iAmps
+	iEngHours
 )
 
 // ---------------------------------------------------------------------------
@@ -266,6 +289,12 @@ func sentences(v []float64, suffix string) string {
 	fmt.Fprintf(&b, "XADC%s,%.1f,%.0f,%.0f,%.2f,%.1f,%.3f,%.1f\n",
 		suffix, v[iIASKt], v[iIndicatedAltFt], v[iVSFpm],
 		v[iKollsmanInHg], v[iOATC], v[iBall], v[iTASKt])
+	// Engine indication. Sent alongside the flight data at the same rate; the
+	// pane is read at a glance rather than scanned, but a stale engine gauge is
+	// no better than a stale airspeed tape.
+	fmt.Fprintf(&b, "XEIS%s,%.0f,%.1f,%.1f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%.0f,%.1f\n",
+		suffix, v[iRPM], v[iFuelFlow], v[iOilPress], v[iOilTemp], v[iEGT],
+		v[iVacuum], v[iFuelLeft], v[iFuelRight], v[iVolts], v[iAmps], v[iEngHours])
 	return b.String()
 }
 

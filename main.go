@@ -40,15 +40,240 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
+	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
+
+// ---------------------------------------------------------------------------
+// Device discovery
+//
+// Why this exists: broadcast is the wrong delivery mode for a 30 Hz stream
+// over Wi-Fi, and no amount of receiver tuning fixes it.
+//
+// 802.11 treats the two cases nothing alike. A unicast frame is acknowledged,
+// retried if it is lost, rate-adapted to the fastest the link supports, and
+// delivered the instant it arrives. A broadcast frame is *buffered by the
+// access point* and released only on a DTIM beacon — typically every 100 to
+// 300 ms, so power-saving clients can sleep between them — then sent at the
+// lowest basic rate with no acknowledgement and no retry.
+//
+// So a perfectly smooth stream leaves this program and reaches the device as
+// lumps a fifth of a second apart with holes punched in them. That is exactly
+// the reported symptom: -to (unicast) is smooth, the default (broadcast) is
+// not, and the difference is in the air rather than in either program.
+//
+// The fix has to make the steady state unicast without making the user find
+// and type an IP address. So the app announces itself on a second port, and
+// this end unicasts to whoever answered. Broadcast stays as the bootstrap that
+// gets the first packet through; once a device is known it stops, because a
+// device receiving both copies is back to being fed duplicates.
+const discoveryPort = 49003
+
+// Where the app sends commands back. Telemetry flows out on 49002, discovery on
+// 49003, and control comes in here — one direction per port, so a stray packet
+// can never be mistaken for the other kind.
+const commandPort = 49004
+
+// listenForCommands turns `XCMD` sentences from the app into simulator events.
+//
+// Format: XCMD,<NAME>,<value>
+//
+// Values are decimal; each handler converts to whatever unit the simulator's key
+// event expects, and those units are not guesses — they are the documented ones,
+// noted at each case because several are surprising (Kohlsman wants
+// millibars × 16, the radio events want BCD).
+func listenForCommands(sc *simConnect) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: commandPort})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "could not listen for commands on %d: %v\n", commandPort, err)
+		return
+	}
+	defer conn.Close()
+	fmt.Printf("Listening for commands on UDP %d.\n", commandPort)
+
+	buf := make([]byte, 1024)
+	for {
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(buf[:n]), "\n") {
+			handleCommand(sc, strings.TrimSpace(line))
+		}
+	}
+}
+
+func handleCommand(sc *simConnect, line string) {
+	if !strings.HasPrefix(line, "XCMD") {
+		return
+	}
+	parts := strings.Split(line, ",")
+	if len(parts) < 2 {
+		return
+	}
+	name := strings.ToUpper(strings.TrimSpace(parts[1]))
+	var value float64
+	if len(parts) >= 3 {
+		value, _ = strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
+	}
+
+	send := func(event string, v int32) {
+		if err := sc.transmit(event, v); err != nil {
+			fmt.Fprintln(os.Stderr, " ", err)
+			return
+		}
+		fmt.Printf("  → %s %v\n", event, v)
+	}
+
+	switch name {
+	case "HDG":
+		// HEADING_BUG_SET takes whole degrees.
+		send("HEADING_BUG_SET", int32(math.Round(value)))
+	case "ALT":
+		// AP_ALT_VAR_SET_ENGLISH takes feet.
+		send("AP_ALT_VAR_SET_ENGLISH", int32(math.Round(value)))
+	case "VS":
+		// AP_VS_VAR_SET_ENGLISH takes feet per minute.
+		send("AP_VS_VAR_SET_ENGLISH", int32(math.Round(value)))
+	case "BARO":
+		// KOHLSMAN_SET wants millibars × 16, NOT inches of mercury. Sending
+		// inches sets the altimeter to something near sea-level nonsense.
+		send("KOHLSMAN_SET", int32(math.Round(value*33.8639*16)))
+	case "CRS":
+		// VOR1_SET takes whole degrees; it is also the OBS course under FMS.
+		send("VOR1_SET", int32(math.Round(value)))
+	case "CRS2":
+		send("VOR2_SET", int32(math.Round(value)))
+	case "COM1":
+		send("COM_STBY_RADIO_SET_HZ", int32(math.Round(value*1e6)))
+	case "COM2":
+		send("COM2_STBY_RADIO_SET_HZ", int32(math.Round(value*1e6)))
+	case "NAV1":
+		send("NAV1_STBY_SET_HZ", int32(math.Round(value*1e6)))
+	case "NAV2":
+		send("NAV2_STBY_SET_HZ", int32(math.Round(value*1e6)))
+	case "COM1SWAP":
+		send("COM_STBY_RADIO_SWAP", 0)
+	case "COM2SWAP":
+		send("COM2_RADIO_SWAP", 0)
+	case "NAV1SWAP":
+		send("NAV1_RADIO_SWAP", 0)
+	case "NAV2SWAP":
+		send("NAV2_RADIO_SWAP", 0)
+	// Autopilot. These are toggles on the simulator side, so the app sends them
+	// as presses of the corresponding bezel key rather than as a desired state —
+	// mirroring a state we cannot read back would drift out of step.
+	case "AP":
+		send("AP_MASTER", 0)
+	case "FD":
+		send("TOGGLE_FLIGHT_DIRECTOR", 0)
+	case "APHDG":
+		send("AP_HDG_HOLD", 0)
+	case "APNAV":
+		send("AP_NAV1_HOLD", 0)
+	case "APALT":
+		send("AP_ALT_HOLD", 0)
+	case "APVS":
+		send("AP_VS_HOLD", 0)
+	case "APFLC":
+		send("FLIGHT_LEVEL_CHANGE", 0)
+	case "APAPR":
+		send("AP_APR_HOLD", 0)
+	case "NOSEUP":
+		send("AP_VS_VAR_INC", 0)
+	case "NOSEDN":
+		send("AP_VS_VAR_DEC", 0)
+	default:
+		fmt.Fprintf(os.Stderr, "  unknown command %q\n", name)
+	}
+}
+
+// How long a device stays known after its last announcement. The app announces
+// every 2 s, so this tolerates two lost announcements before dropping back to
+// broadcast — and lost announcements are likely, since they are themselves
+// broadcast.
+const deviceTimeout = 7 * time.Second
+
+type registry struct {
+	mu      sync.Mutex
+	devices map[string]time.Time
+}
+
+func newRegistry() *registry {
+	return &registry{devices: map[string]time.Time{}}
+}
+
+func (r *registry) seen(ip string, at time.Time) (isNew bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, known := r.devices[ip]
+	r.devices[ip] = at
+	return !known
+}
+
+// live returns the devices still within the timeout, and drops the rest.
+func (r *registry) live(now time.Time) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for ip, at := range r.devices {
+		if now.Sub(at) > deviceTimeout {
+			delete(r.devices, ip)
+			fmt.Printf("  device %s went quiet — back to broadcast if it was the last one\n", ip)
+			continue
+		}
+		out = append(out, ip)
+	}
+	return out
+}
+
+// listenForDevices records every device that announces itself.
+//
+// The announcement is deliberately trivial: any datagram whose text starts
+// with "G1000" counts. The useful content is the source address, which is the
+// one thing the app cannot tell us and we cannot guess.
+func listenForDevices(reg *registry) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: discoveryPort})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "could not listen for devices on %d: %v\n", discoveryPort, err)
+		fmt.Fprintln(os.Stderr, "falling back to broadcast — expect choppy motion")
+		return
+	}
+	defer conn.Close()
+
+	buf := make([]byte, 512)
+	for {
+		n, from, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if !strings.HasPrefix(string(buf[:n]), "G1000") {
+			continue
+		}
+		if reg.seen(from.IP.String(), time.Now()) {
+			fmt.Printf("  found device %s — sending straight to it\n", from.IP)
+		}
+	}
+}
 
 // ---------------------------------------------------------------------------
 // The data set. Order here is the order SimConnect fills the struct, so this
@@ -90,6 +315,68 @@ var simvars = []simvar{
 	{"ELECTRICAL MAIN BUS VOLTAGE", "volts", 1, ""},
 	{"ELECTRICAL BATTERY LOAD", "amperes", 1, ""},
 	{"GENERAL ENG ELAPSED TIME:1", "hours", 1, ""},
+	// Constant-speed airframes only, but always read: the app decides whether the
+	// gauge exists, and a bridge that omitted the value would make that decision
+	// for it.
+	{"ENG MANIFOLD PRESSURE:1", "inHg", 1, ""},
+	{"ENG CYLINDER HEAD TEMPERATURE:1", "fahrenheit", 1, ""},
+	{"ENG PERCENT MAX RPM:1", "percent", 1, ""},
+	// Wind, for the PFD's wind window. AMBIENT WIND DIRECTION is degrees TRUE
+	// and is the direction the wind blows FROM, which is the aviation
+	// convention the display wants — no reciprocal needed.
+	{"AMBIENT WIND DIRECTION", "degrees", 1, ""},
+	{"AMBIENT WIND VELOCITY", "knots", 1, ""},
+	// VOR bearing and DME, so the HSI's bearing pointers have something to point
+	// at. NAV RADIAL is the radial FROM the station; bearing TO it is the
+	// reciprocal, taken on the app side where the display convention lives.
+	{"NAV HAS NAV:1", "bool", 1, ""},
+	{"NAV RADIAL:1", "degrees", 1, ""},
+	{"NAV DME:1", "nautical miles", 1, ""},
+	{"NAV HAS NAV:2", "bool", 1, ""},
+	{"NAV RADIAL:2", "degrees", 1, ""},
+	{"NAV DME:2", "nautical miles", 1, ""},
+	// What the SIMULATOR currently has set. These close the loop: the app adopts
+	// any of these that differs from what it last sent, so a change made in the
+	// cockpit — or by another add-on — shows up on the display.
+	{"COM ACTIVE FREQUENCY:1", "MHz", 1, ""},
+	{"COM STANDBY FREQUENCY:1", "MHz", 1, ""},
+	{"COM ACTIVE FREQUENCY:2", "MHz", 1, ""},
+	{"COM STANDBY FREQUENCY:2", "MHz", 1, ""},
+	{"NAV ACTIVE FREQUENCY:1", "MHz", 1, ""},
+	{"NAV STANDBY FREQUENCY:1", "MHz", 1, ""},
+	{"NAV ACTIVE FREQUENCY:2", "MHz", 1, ""},
+	{"NAV STANDBY FREQUENCY:2", "MHz", 1, ""},
+	{"AUTOPILOT HEADING LOCK DIR", "degrees", 1, ""},
+	{"AUTOPILOT ALTITUDE LOCK VAR", "feet", 1, ""},
+	{"NAV OBS:1", "degrees", 1, ""},
+	// Autopilot / flight director mode state, for the AFCS status box.
+	//
+	// Read rather than remembered: the mode keys the app sends are TOGGLES, so
+	// the app cannot know which modes ended up active. Mirroring a state we
+	// cannot read would drift out of step the first time anything else — the
+	// aircraft's own panel, a failure, a mode reversion — changed it, and a
+	// status box that lies about which mode is flying the aeroplane is worse
+	// than no status box.
+	{"AUTOPILOT MASTER", "bool", 1, ""},
+	{"AUTOPILOT FLIGHT DIRECTOR ACTIVE", "bool", 1, ""},
+	{"AUTOPILOT YAW DAMPER", "bool", 1, ""},
+	{"AUTOPILOT HEADING LOCK", "bool", 1, ""},
+	{"AUTOPILOT NAV1 LOCK", "bool", 1, ""},
+	{"AUTOPILOT APPROACH HOLD", "bool", 1, ""},
+	{"AUTOPILOT BACKCOURSE HOLD", "bool", 1, ""},
+	{"AUTOPILOT GLIDESLOPE HOLD", "bool", 1, ""},
+	{"AUTOPILOT PITCH HOLD", "bool", 1, ""},
+	{"AUTOPILOT ALTITUDE LOCK", "bool", 1, ""},
+	{"AUTOPILOT VERTICAL HOLD", "bool", 1, ""},
+	{"AUTOPILOT FLIGHT LEVEL CHANGE", "bool", 1, ""},
+	{"AUTOPILOT VERTICAL HOLD VAR", "feet per minute", 1, ""},
+	{"AUTOPILOT AIRSPEED HOLD VAR", "knots", 1, ""},
+	// What the autopilot is COUPLED to. The Guide annunciates the navigation
+	// source — FMS, VOR, LOC — not a generic "NAV", because the whole point of
+	// the annunciation is telling GPS roll steering apart from tracking a raw
+	// ground station.
+	{"GPS DRIVES NAV1", "bool", 1, ""},
+	{"NAV HAS LOCALIZER:1", "bool", 1, ""},
 }
 
 // Indices into the decoded values, named so the sentence builder reads clearly.
@@ -120,6 +407,44 @@ const (
 	iVolts
 	iAmps
 	iEngHours
+	iManifold
+	iCHT
+	iPctPower
+	iWindDirDeg
+	iWindKt
+	iNav1HasNav
+	iNav1Radial
+	iNav1DME
+	iNav2HasNav
+	iNav2Radial
+	iNav2DME
+	iCom1Act
+	iCom1Sby
+	iCom2Act
+	iCom2Sby
+	iNav1Act
+	iNav1Sby
+	iNav2Act
+	iNav2Sby
+	iHdgBug
+	iAltSel
+	iObs1
+	iApMaster
+	iFdActive
+	iYawDamper
+	iApHdg
+	iApNav
+	iApApr
+	iApBc
+	iApGs
+	iApPit
+	iApAlt
+	iApVs
+	iApFlc
+	iApVsVar
+	iApIasVar
+	iGpsDrivesNav
+	iNav1HasLoc
 )
 
 // ---------------------------------------------------------------------------
@@ -137,7 +462,50 @@ const (
 	defineID          = 1
 	requestID         = 1
 	simObjectDataHead = 40 // bytes of SIMCONNECT_RECV_SIMOBJECT_DATA before the payload
+
+	// AI traffic. A second definition and request, because traffic cannot come
+	// through the same channel as own-aircraft data: that one asks for ONE object
+	// (the user's), whereas traffic needs RequestDataOnSimObjectType, which
+	// answers once per object found and reports how many there were.
+	recvIDSimObjectByType = 9
+	trafficDefineID       = 2
+	// A RING of request IDs rather than one.
+	//
+	// Re-issuing a request ID while the previous request with that ID is still
+	// outstanding raises DUPLICATE_ID, and how long a sweep takes depends on how
+	// many aircraft are in range — so any fixed interval is a bet. Rotating
+	// through eight IDs makes the collision structurally impossible instead of
+	// merely unlikely, which is the right trade for a fault I cannot reproduce.
+	trafficRequestBase    = 200
+	trafficRequestRing    = 8
+	// SIMCONNECT_SIMOBJECT_TYPE_AIRCRAFT
+	simObjectTypeAircraft = 2
+	// Radius to search, metres. 40 nm is comfortably beyond the 12 nm the
+	// traffic page can show, so targets are already known when they come in range.
+	trafficRadiusMetres = 74000
 )
+
+// The traffic fields, in the order the definition adds them.
+var trafficVars = []simvar{
+	{"PLANE LATITUDE", "degrees", 1, ""},
+	{"PLANE LONGITUDE", "degrees", 1, ""},
+	{"PLANE ALTITUDE", "feet", 1, ""},
+	{"VERTICAL SPEED", "feet per minute", 1, ""},
+	{"PLANE HEADING DEGREES TRUE", "degrees", 1, ""},
+	{"AIRSPEED TRUE", "knots", 1, ""},
+	{"SIM ON GROUND", "bool", 1, ""},
+}
+
+// One AI aircraft, as reported.
+type trafficReport struct {
+	id       uint32
+	lat, lon float64
+	altFt    float64
+	vsFpm    float64
+	headDeg  float64
+	speedKt  float64
+	onGround bool
+}
 
 type simConnect struct {
 	handle uintptr
@@ -147,7 +515,106 @@ type simConnect struct {
 	closeProc           *syscall.LazyProc
 	addToDataDefinition *syscall.LazyProc
 	requestDataOnObject *syscall.LazyProc
+	requestDataOnObjectType *syscall.LazyProc
 	getNextDispatch     *syscall.LazyProc
+	mapClientEvent      *syscall.LazyProc
+	transmitClientEvent *syscall.LazyProc
+
+	// Facility data — airport diagrams and airport information. See the
+	// facility section at the foot of this file.
+	addToFacilityDefinition *syscall.LazyProc
+	requestFacilityData     *syscall.LazyProc
+
+	// What each outgoing call was for, keyed by SimConnect's send ID. An
+	// exception reports the send ID of the call that caused it; without this the
+	// number is unactionable and diagnosis is guesswork.
+	sends       map[uint32]string
+	sendsMu     sync.Mutex
+	getLastSent *syscall.LazyProc
+
+	// The facility calls behind those send IDs, so an exception can be turned
+	// into an action rather than only into a message: a rejected field name
+	// disables that field, and a rejected request fails that block alone.
+	facSends map[uint32]facilitySend
+	facDefs  []*facilityDefinition
+	fac      *facilityService
+
+	// Event IDs already mapped, so each name is registered once.
+	events       map[string]uint32
+	trafficSweep uint32
+	eventsMu sync.Mutex
+	nextID   uint32
+}
+
+// SIMCONNECT_GROUP_PRIORITY_HIGHEST — the priority a client event is sent at.
+const groupPriorityHighest = 1
+
+// transmit sends a simulator key event by name, mapping it on first use.
+//
+// Writes go through key events rather than SetDataOnSimObject because that is
+// what the simulator exposes for these: HEADING_BUG_SET, AP_ALT_VAR_SET_ENGLISH
+// and the autopilot mode keys are events, not settable variables. Trying to poke
+// them as data silently does nothing, which is a long afternoon to diagnose.
+// note records what the most recent call was for, so an exception can name it.
+func (sc *simConnect) note(what string) {
+	var id uint32
+	r, _, _ := sc.getLastSent.Call(sc.handle, uintptr(unsafe.Pointer(&id)))
+	if int32(r) < 0 {
+		return
+	}
+	sc.sendsMu.Lock()
+	// Bounded, so a long session cannot grow this without limit.
+	if len(sc.sends) > 512 {
+		sc.sends = map[uint32]string{}
+	}
+	sc.sends[id] = what
+	sc.sendsMu.Unlock()
+}
+
+func (sc *simConnect) describeSend(id uint32) string {
+	sc.sendsMu.Lock()
+	defer sc.sendsMu.Unlock()
+	if what, ok := sc.sends[id]; ok {
+		return what
+	}
+	return "unknown call"
+}
+
+func (sc *simConnect) transmit(event string, value int32) error {
+	sc.eventsMu.Lock()
+	id, known := sc.events[event]
+	if !known {
+		id = sc.nextID
+		sc.nextID++
+		sc.events[event] = id
+	}
+	sc.eventsMu.Unlock()
+
+	if !known {
+		name, err := syscall.BytePtrFromString(event)
+		if err != nil {
+			return err
+		}
+		r, _, _ := sc.mapClientEvent.Call(
+			sc.handle, uintptr(id), uintptr(unsafe.Pointer(name)),
+		)
+		if int32(r) < 0 {
+			return fmt.Errorf("could not map event %s", event)
+		}
+	}
+
+	r, _, _ := sc.transmitClientEvent.Call(
+		sc.handle,
+		0, // SIMCONNECT_OBJECT_ID_USER
+		uintptr(id),
+		uintptr(uint32(value)),
+		groupPriorityHighest,
+		16, // SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY
+	)
+	if int32(r) < 0 {
+		return fmt.Errorf("could not transmit event %s", event)
+	}
+	return nil
 }
 
 func dial(appName string) (*simConnect, error) {
@@ -165,7 +632,19 @@ func dial(appName string) (*simConnect, error) {
 		closeProc:           dll.NewProc("SimConnect_Close"),
 		addToDataDefinition: dll.NewProc("SimConnect_AddToDataDefinition"),
 		requestDataOnObject: dll.NewProc("SimConnect_RequestDataOnSimObject"),
+		requestDataOnObjectType: dll.NewProc("SimConnect_RequestDataOnSimObjectType"),
 		getNextDispatch:     dll.NewProc("SimConnect_GetNextDispatch"),
+		mapClientEvent:      dll.NewProc("SimConnect_MapClientEventToSimEvent"),
+		getLastSent:         dll.NewProc("SimConnect_GetLastSentPacketID"),
+		sends:               map[uint32]string{},
+		transmitClientEvent: dll.NewProc("SimConnect_TransmitClientEvent"),
+		events:              map[string]uint32{},
+		nextID:              1000, // clear of the data-request IDs
+
+		addToFacilityDefinition: dll.NewProc("SimConnect_AddToFacilityDefinition"),
+		requestFacilityData:     dll.NewProc("SimConnect_RequestFacilityData"),
+		facSends:                map[uint32]facilitySend{},
+		facDefs:                 buildFacilityDefinitions(),
 	}
 
 	name, err := syscall.BytePtrFromString(appName)
@@ -212,6 +691,56 @@ func (sc *simConnect) define() error {
 	return nil
 }
 
+// defineTraffic builds the second data definition, for AI aircraft.
+func (sc *simConnect) defineTraffic() error {
+	for _, v := range trafficVars {
+		name, err := syscall.BytePtrFromString(v.name)
+		if err != nil {
+			return err
+		}
+		unit, err := syscall.BytePtrFromString(v.unit)
+		if err != nil {
+			return err
+		}
+		r, _, _ := sc.addToDataDefinition.Call(
+			sc.handle,
+			uintptr(trafficDefineID),
+			uintptr(unsafe.Pointer(name)),
+			uintptr(unsafe.Pointer(unit)),
+			0, 0, 0, 0,
+		)
+		if int32(r) < 0 {
+			return fmt.Errorf("could not define traffic var %q", v.name)
+		}
+		sc.note(fmt.Sprintf("AddToDataDefinition(traffic, %q %q)", v.name, v.unit))
+	}
+	return nil
+}
+
+// requestTraffic asks for every AI aircraft within range, once.
+//
+// This is a *poll*, not a subscription: RequestDataOnSimObjectType answers with
+// one message per object found and then stops, so it has to be re-asked. Own
+// aircraft data uses the subscription form instead, which is why traffic needed a
+// second request path rather than more fields on the first.
+func (sc *simConnect) requestTraffic() error {
+	// Next ID in the ring.
+	sc.trafficSweep++
+	id := trafficRequestBase + (sc.trafficSweep % trafficRequestRing)
+	r, _, _ := sc.requestDataOnObjectType.Call(
+		sc.handle,
+		uintptr(id),
+		uintptr(trafficDefineID),
+		uintptr(trafficRadiusMetres),
+		uintptr(simObjectTypeAircraft),
+	)
+	if int32(r) < 0 {
+		return fmt.Errorf("could not request traffic")
+	}
+	sc.note(fmt.Sprintf("RequestDataOnSimObjectType(traffic, req %d)", id))
+	return nil
+}
+
 func (sc *simConnect) request() error {
 	r, _, _ := sc.requestDataOnObject.Call(
 		sc.handle,
@@ -228,7 +757,7 @@ func (sc *simConnect) request() error {
 }
 
 // poll returns the next set of values, or nil if nothing is waiting.
-func (sc *simConnect) poll() ([]float64, error) {
+func (sc *simConnect) poll() ([]float64, *trafficReport, bool, error) {
 	var ptr uintptr
 	var size uint32
 	r, _, _ := sc.getNextDispatch.Call(
@@ -237,7 +766,7 @@ func (sc *simConnect) poll() ([]float64, error) {
 		uintptr(unsafe.Pointer(&size)),
 	)
 	if int32(r) < 0 || ptr == 0 {
-		return nil, nil // nothing pending; not an error
+		return nil, nil, false, nil // nothing pending; not an error
 	}
 
 	// The buffer belongs to SimConnect, not the Go heap, so it will not move.
@@ -254,16 +783,116 @@ func (sc *simConnect) poll() ([]float64, error) {
 			raw := *(*float64)(unsafe.Add(base, simObjectDataHead+i*8))
 			values[i] = raw * simvars[i].scale
 		}
-		return values, nil
+		return values, nil, false, nil
+	case recvIDSimObjectByType:
+		// Same struct as SIMOBJECT_DATA, so the payload sits at the same offset;
+		// dwObjectID at +16 is what makes each target identifiable between polls.
+		objectID := *(*uint32)(unsafe.Add(base, 16))
+		field := func(i int) float64 {
+			return *(*float64)(unsafe.Add(base, simObjectDataHead+i*8))
+		}
+		// The user's own aircraft is returned in this set too. Skipping it is not
+		// cosmetic: left in, the display draws a target sitting exactly on top of
+		// own-ship, permanently at zero separation, which is an unmissable false
+		// traffic advisory.
+		// SIMCONNECT_RECV_SIMOBJECT_DATA: dwentrynumber at +28, dwoutof at +32.
+		// The sweep is finished when this is the last entry — or immediately when
+		// there were none to send, which is how an empty sky arrives.
+		entry := *(*uint32)(unsafe.Add(base, 28))
+		outOf := *(*uint32)(unsafe.Add(base, 32))
+		done := outOf == 0 || entry >= outOf
+
+		if objectID == 1 {
+			return nil, nil, done, nil
+		}
+		return nil, &trafficReport{
+			id:       objectID,
+			lat:      field(0),
+			lon:      field(1),
+			altFt:    field(2),
+			vsFpm:    field(3),
+			headDeg:  field(4),
+			speedKt:  field(5),
+			onGround: field(6) != 0,
+		}, done, nil
 	case recvIDException:
 		code := *(*uint32)(unsafe.Add(base, 12))
-		return nil, fmt.Errorf("SimConnect exception %d — usually a bad simvar name or unit", code)
+		// dwSendID at +16 identifies which call failed, and the index at +20 which
+		// datum — both worth printing, because "bad simvar name" was a guess that
+		// sent us looking in the wrong place for a duplicate request ID.
+		sendID := *(*uint32)(unsafe.Add(base, 16))
+		index := *(*uint32)(unsafe.Add(base, 20))
+		// A facility exception is actionable rather than merely printable: it
+		// names the field or the request that the simulator rejected, so the
+		// affected field is switched off and the affected block is failed —
+		// alone. Telemetry is untouched either way; that is requirement 6.
+		extra := sc.facilityException(sendID, code)
+		return nil, nil, false, &simError{
+			msg: fmt.Sprintf("SimConnect exception %d (index %d) — %s\n  failing call: %s%s",
+				code, index, exceptionName(code), sc.describeSend(sendID), extra),
+			fatal: false,
+		}
 	case recvIDQuit:
-		return nil, fmt.Errorf("the simulator closed the connection")
+		return nil, nil, false, &simError{msg: "the simulator closed the connection", fatal: true}
 	case recvIDOpen:
-		return nil, nil
+		return nil, nil, false, nil
+	default:
+		// Everything else. Facility data arrives here, and is recognised by shape
+		// rather than by a hard-coded SIMCONNECT_RECV_ID — see consume().
+		if sc.fac != nil {
+			sc.fac.consume(base, id, size)
+		}
 	}
-	return nil, nil
+	return nil, nil, false, nil
+}
+
+// simError carries whether the condition is fatal. A SimConnect exception is a
+// complaint about ONE call; the connection is still up and every other datum is
+// still flowing, so killing the bridge over it throws away working telemetry.
+// Only a QUIT — the simulator actually going away — ends the run.
+type simError struct {
+	msg   string
+	fatal bool
+}
+
+func (e *simError) Error() string { return e.msg }
+
+func isFatal(err error) bool {
+	var se *simError
+	if errors.As(err, &se) {
+		return se.fatal
+	}
+	return true
+}
+
+// exceptionName turns the codes that actually come up into something actionable.
+func exceptionName(code uint32) string {
+	switch code {
+	case 3:
+		return "unrecognized ID"
+	case 7:
+		return "simvar name or unit not recognised"
+	case 12:
+		return "too many requests"
+	case 26:
+		return "already subscribed"
+	case 28:
+		return "data definition error"
+	case 29:
+		return "duplicate ID — a request was re-issued while still outstanding"
+	case 31:
+		return "out of bounds"
+	case 32:
+		return "already created"
+	case 36:
+		return "invalid data type"
+	case 37:
+		return "invalid data size"
+	case 38:
+		return "invalid data error"
+	default:
+		return "see SIMCONNECT_EXCEPTION"
+	}
 }
 
 func (sc *simConnect) close() {
@@ -286,15 +915,70 @@ func sentences(v []float64, suffix string) string {
 	fmt.Fprintf(&b, "XATT%s,%.1f,%.2f,%.2f\n",
 		suffix, norm360(v[iHeadingTrue]), v[iPitchDeg], v[iBankDeg])
 	// The air data no off-the-shelf bridge can carry.
-	fmt.Fprintf(&b, "XADC%s,%.1f,%.0f,%.0f,%.2f,%.1f,%.3f,%.1f\n",
+	fmt.Fprintf(&b, "XADC%s,%.1f,%.0f,%.0f,%.2f,%.1f,%.3f,%.1f,%.0f,%.0f\n",
 		suffix, v[iIASKt], v[iIndicatedAltFt], v[iVSFpm],
-		v[iKollsmanInHg], v[iOATC], v[iBall], v[iTASKt])
+		v[iKollsmanInHg], v[iOATC], v[iBall], v[iTASKt],
+		v[iWindDirDeg], v[iWindKt])
+
+	// XVOR carries what the bearing pointers need. Sent every cycle so a station
+	// coming into or going out of range is reflected promptly; the has-nav flags
+	// are what let the app draw "NO DATA" rather than a stale needle.
+	fmt.Fprintf(&b, "XVOR%s,%.0f,%.1f,%.1f,%.0f,%.1f,%.1f\n",
+		suffix,
+		v[iNav1HasNav], v[iNav1Radial], v[iNav1DME],
+		v[iNav2HasNav], v[iNav2Radial], v[iNav2DME])
+
+	// XSET reports what the simulator currently has set, so the display can
+	// follow changes made anywhere else. The app treats a value that differs from
+	// what it last sent as the sim having won the race, and adopts it.
+	fmt.Fprintf(&b, "XSET%s,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,%.0f,%.2f\n",
+		suffix,
+		v[iCom1Act], v[iCom1Sby], v[iCom2Act], v[iCom2Sby],
+		v[iNav1Act], v[iNav1Sby], v[iNav2Act], v[iNav2Sby],
+		norm360(v[iHdgBug]), v[iAltSel], norm360(v[iObs1]),
+		v[iKollsmanInHg])
+
+	// XAFCS reports the autopilot's actual mode state, so the status box shows
+	// what is flying the aeroplane rather than what the app last asked for.
+	fmt.Fprintf(&b, "XAFCS%s,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f\n",
+		suffix,
+		v[iApMaster], v[iFdActive], v[iYawDamper],
+		v[iApHdg], v[iApNav], v[iApApr], v[iApBc], v[iApGs],
+		v[iApPit], v[iApAlt], v[iApVs], v[iApFlc],
+		v[iApVsVar], v[iApIasVar],
+		v[iGpsDrivesNav], v[iNav1HasLoc])
 	// Engine indication. Sent alongside the flight data at the same rate; the
 	// pane is read at a glance rather than scanned, but a stale engine gauge is
 	// no better than a stale airspeed tape.
-	fmt.Fprintf(&b, "XEIS%s,%.0f,%.1f,%.1f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%.0f,%.1f\n",
+	fmt.Fprintf(&b, "XEIS%s,%.0f,%.1f,%.1f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%.0f,%.1f,%.1f,%.0f,%.0f\n",
 		suffix, v[iRPM], v[iFuelFlow], v[iOilPress], v[iOilTemp], v[iEGT],
-		v[iVacuum], v[iFuelLeft], v[iFuelRight], v[iVolts], v[iAmps], v[iEngHours])
+		v[iVacuum], v[iFuelLeft], v[iFuelRight], v[iVolts], v[iAmps], v[iEngHours],
+		v[iManifold], v[iCHT], v[iPctPower])
+	return b.String()
+}
+
+// trafficSentences renders the current traffic set as ForeFlight XTRAFFIC lines.
+//
+// XTRAFFIC<suffix>,<id>,<lat>,<lon>,<alt ft>,<vs fpm>,<airborne>,<heading>,
+//          <speed kt>,<callsign>
+//
+// Callsign is left empty: SimConnect returns it as a string, which this
+// definition-of-doubles channel cannot carry, and a fabricated tail number on a
+// traffic display would be worse than none.
+func trafficSentences(traffic map[uint32]*trafficReport, suffix string) string {
+	if len(traffic) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, t := range traffic {
+		airborne := 1
+		if t.onGround {
+			airborne = 0
+		}
+		fmt.Fprintf(&b, "XTRAFFIC%s,%d,%.6f,%.6f,%.0f,%.0f,%d,%.0f,%.0f,\n",
+			suffix, t.id, t.lat, t.lon, t.altFt, t.vsFpm, airborne,
+			norm360(t.headDeg), t.speedKt)
+	}
 	return b.String()
 }
 
@@ -315,6 +999,8 @@ func main() {
 	suffix := flag.String("suffix", "MSFS", "source suffix on each sentence tag")
 	dump := flag.Bool("dump", false, "print every value once and exit")
 	watch := flag.Bool("watch", false, "print values continuously, send nothing")
+	airport := flag.String("airport", "", "extract one airport, print the JSON and exit — the way to check the facility field tables")
+	noFacility := flag.Bool("no-facility", false, "do not serve airport data on TCP 49005")
 	flag.Parse()
 
 	fmt.Println("G1000 Sim Link bridge — MSFS via SimConnect")
@@ -332,32 +1018,135 @@ func main() {
 		pause()
 		os.Exit(1)
 	}
+	if err := sc.defineTraffic(); err != nil {
+		fmt.Fprintln(os.Stderr, "\n"+err.Error())
+		pause()
+		os.Exit(1)
+	}
+	// Airport data is an extra, so a failure here is reported and stepped over.
+	// Losing a taxi diagram must never cost the flight instruments.
+	if err := sc.defineFacilities(); err != nil {
+		fmt.Fprintln(os.Stderr, "airport data unavailable:", err)
+		sc.facDefs = nil
+	}
 	if err := sc.request(); err != nil {
 		fmt.Fprintln(os.Stderr, "\n"+err.Error())
 		pause()
 		os.Exit(1)
 	}
 
-	dest := "255.255.255.255"
-	if *to != "" {
-		dest = *to
-	}
-	addr := &net.UDPAddr{IP: net.ParseIP(dest), Port: *port}
-	conn, err := net.DialUDP("udp", nil, addr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "could not open UDP socket:", err)
-		pause()
-		os.Exit(1)
-	}
-	defer conn.Close()
+	// Delivery socket.
+	//
+	// -to is the proven-smooth path and is left exactly as it was: a connected
+	// unicast socket to the address the user gave. The default path is the new
+	// one — see the discovery section at the top of the file for why broadcast
+	// alone is not good enough over Wi-Fi. It starts by broadcasting, and the
+	// instant a device announces itself it switches to unicasting straight to
+	// that device, which is the same smooth path as -to but without anyone
+	// having to find and type an IP.
+	var send func(payload string)
 
-	if *dump || *watch {
+	switch {
+	case *dump || *watch || *airport != "":
+		// No socket; the loop prints instead of sending.
+
+	case *to != "":
+		addr := &net.UDPAddr{IP: net.ParseIP(*to), Port: *port}
+		conn, err := net.DialUDP("udp", nil, addr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "could not open UDP socket:", err)
+			pause()
+			os.Exit(1)
+		}
+		defer conn.Close()
+		send = func(p string) { conn.Write([]byte(p)) }
+
+	default:
+		sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "could not open UDP socket:", err)
+			pause()
+			os.Exit(1)
+		}
+		defer sock.Close()
+		// Permit the limited-broadcast bootstrap.
+		if rc, cerr := sock.SyscallConn(); cerr == nil {
+			rc.Control(func(fd uintptr) {
+				syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
+			})
+		}
+
+		reg := newRegistry()
+		go listenForDevices(reg)
+		go listenForCommands(sc)
+
+		bcast := &net.UDPAddr{IP: net.IPv4bcast, Port: *port}
+		var targets []*net.UDPAddr
+		var refreshed time.Time
+		broadcasting := true
+
+		send = func(p string) {
+			payload := []byte(p)
+			now := time.Now()
+			// Refresh the target list about once a second; the hot path just
+			// reuses it. Recomputing every packet would lock the registry 30
+			// times a second to no benefit.
+			if now.Sub(refreshed) >= time.Second {
+				live := reg.live(now)
+				targets = targets[:0]
+				for _, ip := range live {
+					targets = append(targets, &net.UDPAddr{IP: net.ParseIP(ip), Port: *port})
+				}
+				refreshed = now
+				switch {
+				case len(targets) == 0 && !broadcasting:
+					broadcasting = true
+					fmt.Println("  no devices known — broadcasting")
+				case len(targets) > 0 && broadcasting:
+					broadcasting = false
+				}
+			}
+			// A known device is fed by unicast; that is the whole fix. Only when
+			// none is known do we fall back to the choppy broadcast bootstrap.
+			if len(targets) == 0 {
+				sock.WriteToUDP(payload, bcast)
+				return
+			}
+			for _, addr := range targets {
+				sock.WriteToUDP(payload, addr)
+			}
+		}
+	}
+
+	// Airport data. The service exists whenever the definitions were accepted;
+	// only the HTTP listener is conditional, because -dump/-watch/-airport are
+	// diagnostics that should not open a port.
+	var oneShot chan facilityResult
+	if len(sc.facDefs) > 0 {
+		sc.fac = newFacilityService()
+		if *airport != "" {
+			oneShot = make(chan facilityResult, 1)
+			sc.fac.jobs <- &facilityJob{
+				icao:    strings.ToUpper(*airport),
+				refresh: true, // -airport is a check of the live extraction, never of the cache
+				raw:     true,
+				reply:   oneShot,
+			}
+		} else if !*noFacility && !*dump && !*watch {
+			sc.fac.serve()
+		}
+	}
+
+	switch {
+	case *airport != "":
+		fmt.Printf("Extracting %s. This asks the simulator for the whole airport once.\n", strings.ToUpper(*airport))
+	case *dump || *watch:
 		fmt.Println("Reading. Ctrl-C to stop.")
-	} else if *to == "" {
-		fmt.Printf("Broadcasting on UDP %d, up to %.0f Hz.\n", *port, *rate)
-		fmt.Println("Every device on this network running the app will pick it up.")
-	} else {
-		fmt.Printf("Sending to %s:%d, up to %.0f Hz.\n", dest, *port, *rate)
+	case *to != "":
+		fmt.Printf("Sending to %s:%d, up to %.0f Hz.\n", *to, *port, *rate)
+	default:
+		fmt.Printf("Broadcasting on UDP %d until a device answers, then unicasting to it (up to %.0f Hz).\n", *port, *rate)
+		fmt.Println("Devices on this network running the app are found automatically — no IP to type.")
 	}
 	fmt.Println("Ctrl-C to stop.")
 	fmt.Println()
@@ -380,12 +1169,71 @@ func main() {
 	lastReport := time.Now()
 	var latest []float64
 
+	// Traffic is polled, not subscribed, so it needs re-asking. 1 Hz matches how
+	// often ADS-B targets actually update; faster would be churn.
+	traffic := map[uint32]*trafficReport{}
+	sweep := map[uint32]*trafficReport{}
+	var lastTrafficPoll time.Time
+	sweepInFlight := false
+
 	for {
-		values, err := sc.poll()
+		// Airport extraction is driven from here, and only from here: SimConnect
+		// is not thread-safe and the handle belongs to this loop, so the HTTP
+		// goroutines hand work over on a channel and never touch it themselves.
+		sc.stepFacility(time.Now())
+		if oneShot != nil {
+			select {
+			case res := <-oneShot:
+				printFacilityResult(res)
+				return
+			default:
+			}
+		}
+
+		// Only ask again once the previous sweep has finished.
+		//
+		// Re-issuing the same request ID while one is still outstanding is what
+		// raised SimConnect exception 29 (DUPLICATE_ID): a 1 Hz timer fired the
+		// next sweep while the previous was still delivering its objects. The
+		// 5 s escape hatch covers a completion message that never arrives, so a
+		// lost packet cannot wedge traffic off permanently.
+		if !sweepInFlight || time.Since(lastTrafficPoll) > 5*time.Second {
+			if time.Since(lastTrafficPoll) >= time.Second {
+				sweep = map[uint32]*trafficReport{}
+				if err := sc.requestTraffic(); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+				}
+				lastTrafficPoll = time.Now()
+				sweepInFlight = true
+			}
+		}
+
+		values, target, sweepDone, err := sc.poll()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			pause()
-			return
+			if isFatal(err) {
+				pause()
+				return
+			}
+			// Recoverable: the connection is fine and the rest of the data is
+			// still arriving. Treat it as a finished sweep so traffic cannot wedge
+			// waiting for a completion that will never come.
+			sweepInFlight = false
+			continue
+		}
+		if target != nil {
+			sweep[target.id] = target
+		}
+		if sweepDone {
+			// The completed sweep replaces the published set, so an aircraft that
+			// has left the area disappears rather than lingering at its last
+			// position. Swapping only on completion means a half-delivered sweep is
+			// never shown.
+			traffic = sweep
+			sweepInFlight = false
+		}
+		if target != nil {
+			continue
 		}
 		if values == nil {
 			// Nothing pending. Sleep briefly rather than spinning a core.
@@ -394,6 +1242,18 @@ func main() {
 		}
 		latest = values
 		received++
+		if sc.fac != nil {
+			// What /health reports as "sim": the simulator is delivering frames.
+			// A bridge that is up but receiving nothing is a state the app has to
+			// be able to tell apart from a bridge it cannot reach.
+			sc.fac.lastSample.Store(time.Now().UnixNano())
+		}
+
+		if *airport != "" {
+			// The extraction is the whole job; telemetry is only being drained so
+			// the dispatch queue keeps moving.
+			continue
+		}
 
 		if *dump || *watch {
 			printValues(latest)
@@ -408,7 +1268,7 @@ func main() {
 		if now.Sub(lastSend) < minInterval {
 			continue
 		}
-		conn.Write([]byte(sentences(latest, *suffix)))
+		send(sentences(latest, *suffix) + trafficSentences(traffic, *suffix))
 		lastSend = now
 		sent++
 
@@ -437,4 +1297,2179 @@ func printValues(v []float64) {
 func pause() {
 	fmt.Println("\nPress Enter to close.")
 	fmt.Scanln()
+}
+
+// ---------------------------------------------------------------------------
+// Facility data — the SafeTaxi diagram and the airport information page
+//
+// What this is
+// ------------
+// SimConnect's Facility Data API answers a different kind of question from the
+// simvar table above: not "what is the aeroplane doing" thirty times a second,
+// but "what is this airport" once. The taxi network at a large field is a few
+// hundred kilobytes and it does not change while the simulator is running, so
+// it must not go anywhere near the telemetry loop. It is extracted once per
+// ICAO, cached in memory and on disk, and served over a read-only HTTP
+// endpoint on TCP 49005 — one more direction, one more port, matching the
+// discipline already in this file (49002 out, 49003 discovery, 49004 in).
+//
+// Why HTTP and not more UDP
+// -------------------------
+// A 400 KB airport is ~300 datagrams. Doing that over UDP means fragment IDs, a
+// completion bitmap, NAKs, retransmission and a reassembly timeout — TCP, badly
+// — inside a component that cannot be tested here. It would also be
+// undebuggable: curl cannot speak it, so diagnosing a bad airport would need a
+// second tool written on the far side of a machine boundary. `net/http` is
+// stdlib, so the single-exe-no-dependencies property survives intact, and
+// `curl http://<pc>:49005/airport/KSFO | jq` works from any machine on the LAN.
+//
+// UNVERIFIED — read this before trusting a diagram
+// ------------------------------------------------
+// None of what follows has been run against a simulator. Three things are
+// inferred from the SDK documentation rather than observed, and each has an
+// explicit mitigation in the code:
+//
+//  1. FIELD NAMES AND TYPES. `SimConnect_AddToFacilityDefinition` takes a name
+//     and no type; the type is whatever the SDK decided. A single wrong name is
+//     rejected asynchronously and would otherwise SHIFT every field after it,
+//     silently. So: every call is registered with note(), the exception handler
+//     switches the offending field off by name, and every record is length-
+//     checked against the layout before it is decoded. A wrong name degrades to
+//     a missing field; a wrong type degrades to a named warning and a dropped
+//     block. Neither can corrupt a neighbour.
+//
+//  2. SIMCONNECT_FACILITY_DATA_TYPE AND THE RECV IDs. Both are enums whose
+//     numeric values differ across SDK versions and neither can be checked from
+//     here. Rather than hard-code them, this uses ONE FACILITY DEFINITION PER
+//     BLOCK TYPE — eight definitions, eight requests — so the request ID says
+//     which block a record belongs to and the Type field is never consulted.
+//     The recv IDs are likewise learned at runtime by shape: a message carrying
+//     an outstanding facility request ID at offset 12 is facility data, and one
+//     whose whole size is 16 bytes is the END marker. The observed values are
+//     printed once, so they stop being a mystery after the first run.
+//
+//  3. THE TAXI FRAME. TAXI_POINT positions arrive as BIAS_X / BIAS_Z metres from
+//     the airport reference; which way Z points is exactly the class of thing
+//     that cost this project a debugging session over MSFS reporting pitch
+//     positive nose-down. So the bridge checks itself: RUNWAY-type taxi paths
+//     must lie along the runway rectangles that the RUNWAY block gives in
+//     latitude and longitude. All four sign combinations are scored and a
+//     warning names the winner if it is not the assumed one.
+//
+// What is NOT here, and cannot be
+// -------------------------------
+// Apron polygons, Hot Spots, buildings and control-tower landmarks. The Facility
+// Data API has no block for any of them — they live in scenery BGL geometry. The
+// nearest honest substitute is the union of PARKING-type taxi ribbons and the
+// parking circles, which is genuinely what the simulator holds. Nothing here
+// fabricates a shape it does not have a source for.
+// ---------------------------------------------------------------------------
+
+const (
+	// Bulk pull. One direction per port, so a stray packet can never be mistaken
+	// for the other kind — the same rule the UDP ports already follow.
+	facilityPort = 49005
+
+	// Version of the JSON document below. The app refuses a schema it does not
+	// understand rather than drawing pavement it has guessed at.
+	facilitySchema = 1
+
+	bridgeVersion = "g1000-bridge 0.4.0"
+
+	// Request IDs. 1 is own-aircraft and 200–207 is the traffic ring, so these
+	// start well clear of both; they are never reused within a session, because
+	// re-issuing a live ID is what raised DUPLICATE_ID before.
+	facilityRequestBase = 300
+
+	// Definition IDs. 1 is telemetry, 2 is traffic.
+	facilityDefineBase = 10
+
+	// SIMCONNECT_RECV_FACILITY_DATA: SIMCONNECT_RECV (dwSize, dwVersion, dwID =
+	// 12 bytes) then UserRequestId, UniqueRequestId, ParentUniqueRequestId, Type,
+	// IsListItem, ItemIndex, ListSize — seven DWORDs — before the payload.
+	facilityDataHead = 40
+
+	// SIMCONNECT_RECV_FACILITY_DATA_END is the 12-byte header plus a single
+	// RequestId, and is the only facility message that can be this small: the
+	// smallest data record here is the airport root, at 40 + 8.
+	facilityEndSize = 16
+
+	// How long one airport may take. Generous, because a big international is
+	// several thousand messages interleaved with the 30 Hz stream; if it expires
+	// the request is answered 504 rather than served half-drawn.
+	facilityTimeout = 12 * time.Second
+
+	// How long an ICAO the simulator did not recognise stays "not there". Without
+	// this, an aircraft parked next to a field the scenery has never heard of
+	// re-asks on every position update.
+	facilityMissTTL = 10 * time.Minute
+)
+
+// ---------------------------------------------------------------------------
+// The facility definitions
+//
+// SimConnect builds a definition from a stream of tokens — "OPEN AIRPORT", the
+// field names, "OPEN RUNWAY", its field names, "CLOSE RUNWAY", "CLOSE AIRPORT" —
+// and returns one message per record with the fields packed in the order they
+// were added.
+//
+// Two rules shape the tables below and both are defensive:
+//
+//   - ONE CHILD BLOCK PER DEFINITION. Eight definitions instead of one means the
+//     request ID identifies the block, so SIMCONNECT_FACILITY_DATA_TYPE — an
+//     enum this file cannot verify — is never needed. It also isolates failure:
+//     if TAXI_PARKING has a bad field name, parking is lost and the runways,
+//     frequencies and taxiways are not.
+//
+//   - WIDEST FIELDS FIRST, STRINGS LAST. Ordering doubles, then floats and ints,
+//     then char arrays makes a tightly packed layout and a naturally aligned one
+//     identical, so it does not matter which the SDK produces. It also puts the
+//     one field whose width is a guess — the trailing string — where a wrong
+//     guess can be corrected from the record's own length instead of shifting
+//     everything after it.
+//
+// Only fields the two features actually need are requested. Every extra field is
+// another name that can be wrong.
+// ---------------------------------------------------------------------------
+
+type fieldKind uint8
+
+const (
+	fF64 fieldKind = iota
+	fF32
+	fI32
+	fStr
+)
+
+type facField struct {
+	name string
+	kind fieldKind
+	size int // bytes on the wire; for fStr, the declared char-array length
+
+	// Set when SimConnect complained about this name. The field is then skipped
+	// in every subsequent decode, which turns "one bad name corrupts the record"
+	// into "one value is missing".
+	rejected bool
+}
+
+func fld(name string, kind fieldKind, size int) *facField {
+	return &facField{name: name, kind: kind, size: size}
+}
+
+type facilityDefinition struct {
+	id uint32 // SimConnect definition ID, assigned in defineFacilities
+
+	// The child block, or "" for the definition that fetches the airport's own
+	// scalars and nothing else.
+	block string
+
+	root   []*facField
+	fields []*facField
+
+	rootIndex  map[string]int
+	childIndex map[string]int
+}
+
+func (d *facilityDefinition) label() string {
+	if d.block == "" {
+		return "AIRPORT"
+	}
+	return "AIRPORT/" + d.block
+}
+
+// The airport's own scalars. Requested by a definition of their own so that the
+// record can never be confused with a child block.
+func airportFields() []*facField {
+	return []*facField{
+		fld("LATITUDE", fF64, 8),
+		fld("LONGITUDE", fF64, 8),
+		fld("ALTITUDE", fF64, 8),
+		fld("TOWER_LATITUDE", fF64, 8),
+		fld("TOWER_LONGITUDE", fF64, 8),
+		fld("TOWER_ALTITUDE", fF64, 8),
+		fld("MAGVAR", fF32, 4),
+		fld("TRANSITION_ALTITUDE", fF32, 4),
+		// Declared counts. Worth the eight extra names on their own: comparing
+		// them against what actually arrived is the only way to tell a complete
+		// extraction from one that stopped early, and a taxi diagram that is
+		// missing a third of its pavement looks exactly like a complete one.
+		fld("N_RUNWAYS", fI32, 4),
+		fld("N_FREQUENCIES", fI32, 4),
+		fld("N_HELIPADS", fI32, 4),
+		fld("N_TAXI_POINTS", fI32, 4),
+		fld("N_TAXI_PARKINGS", fI32, 4),
+		fld("N_TAXI_PATHS", fI32, 4),
+		fld("N_TAXI_NAMES", fI32, 4),
+		fld("ICAO", fStr, 8),
+		fld("REGION", fStr, 8),
+		fld("NAME64", fStr, 64),
+	}
+}
+
+// Every child definition still has to open an AIRPORT block to hang the child
+// off. One field is asked for, not none: an empty block may not be legal, and a
+// root record has to be distinguishable from a child record by something. It is
+// distinguished by ParentUniqueRequestId == 0; LATITUDE is here so the record
+// has a body at all.
+func rootStub() []*facField {
+	return []*facField{fld("LATITUDE", fF64, 8)}
+}
+
+func buildFacilityDefinitions() []*facilityDefinition {
+	defs := []*facilityDefinition{
+		{block: "", root: airportFields()},
+
+		{block: "RUNWAY", root: rootStub(), fields: []*facField{
+			fld("LATITUDE", fF64, 8), // runway CENTRE, not a threshold
+			fld("LONGITUDE", fF64, 8),
+			fld("ALTITUDE", fF64, 8),
+			fld("HEADING", fF32, 4), // degrees TRUE, of the primary end
+			fld("LENGTH", fF32, 4),
+			fld("WIDTH", fF32, 4),
+			fld("PATTERN_ALTITUDE", fF32, 4),
+			fld("SLOPE", fF32, 4),
+			fld("SURFACE", fI32, 4),
+			fld("PRIMARY_NUMBER", fI32, 4),
+			fld("PRIMARY_DESIGNATOR", fI32, 4),
+			fld("SECONDARY_NUMBER", fI32, 4),
+			fld("SECONDARY_DESIGNATOR", fI32, 4),
+			fld("PRIMARY_ILS_ICAO", fStr, 8),
+			fld("SECONDARY_ILS_ICAO", fStr, 8),
+		}},
+
+		{block: "FREQUENCY", root: rootStub(), fields: []*facField{
+			fld("FREQUENCY", fI32, 4), // Hz
+			fld("TYPE", fI32, 4),
+			fld("NAME", fStr, 64),
+		}},
+
+		{block: "HELIPAD", root: rootStub(), fields: []*facField{
+			fld("LATITUDE", fF64, 8),
+			fld("LONGITUDE", fF64, 8),
+			fld("ALTITUDE", fF64, 8),
+			fld("HEADING", fF32, 4),
+			fld("LENGTH", fF32, 4),
+			fld("WIDTH", fF32, 4),
+			fld("SURFACE", fI32, 4),
+			fld("TYPE", fI32, 4),
+		}},
+
+		{block: "TAXI_POINT", root: rootStub(), fields: []*facField{
+			fld("BIAS_X", fF32, 4), // metres from the airport reference
+			fld("BIAS_Z", fF32, 4),
+			fld("TYPE", fI32, 4),
+			fld("ORIENTATION", fI32, 4),
+		}},
+
+		{block: "TAXI_PARKING", root: rootStub(), fields: []*facField{
+			fld("BIAS_X", fF32, 4),
+			fld("BIAS_Z", fF32, 4),
+			fld("HEADING", fF32, 4),
+			fld("RADIUS", fF32, 4),
+			fld("TYPE", fI32, 4),
+			fld("NAME", fI32, 4), // an ENUM, not a string: GATE, GATE_A, DOCK…
+			fld("NUMBER", fI32, 4),
+		}},
+
+		{block: "TAXI_PATH", root: rootStub(), fields: []*facField{
+			fld("WIDTH", fF32, 4),
+			fld("TYPE", fI32, 4),
+			fld("START", fI32, 4),
+			fld("END", fI32, 4),
+			fld("NAME_INDEX", fI32, 4),
+			fld("NUMBER", fI32, 4),     // runway number, when TYPE is RUNWAY
+			fld("DESIGNATOR", fI32, 4), // runway designator, likewise
+			fld("SURFACE", fI32, 4),
+		}},
+
+		{block: "TAXI_NAME", root: rootStub(), fields: []*facField{
+			// The only field in the block, so its declared width does not have to
+			// be right: a lone trailing string is resized from the record length.
+			fld("NAME", fStr, 32),
+		}},
+	}
+	for _, d := range defs {
+		d.rootIndex = indexFields(d.root)
+		d.childIndex = indexFields(d.fields)
+	}
+	return defs
+}
+
+func indexFields(fs []*facField) map[string]int {
+	m := make(map[string]int, len(fs))
+	for i, f := range fs {
+		m[f.name] = i
+	}
+	return m
+}
+
+// ---------------------------------------------------------------------------
+// SimConnect calls
+// ---------------------------------------------------------------------------
+
+// facilitySend records what one outgoing facility call was for, so an exception
+// naming its send ID can be acted on rather than only printed.
+type facilitySend struct {
+	field   *facField // AddToFacilityDefinition
+	request uint32    // RequestFacilityData
+}
+
+func (sc *simConnect) noteFacility(what string, info facilitySend) {
+	var id uint32
+	r, _, _ := sc.getLastSent.Call(sc.handle, uintptr(unsafe.Pointer(&id)))
+	if int32(r) < 0 {
+		return
+	}
+	sc.sendsMu.Lock()
+	if len(sc.sends) > 512 {
+		sc.sends = map[uint32]string{}
+	}
+	if len(sc.facSends) > 4096 {
+		sc.facSends = map[uint32]facilitySend{}
+	}
+	sc.sends[id] = what
+	sc.facSends[id] = info
+	sc.sendsMu.Unlock()
+}
+
+// facilityException turns a SimConnect complaint into a repair, and returns the
+// line to append to the printed message.
+//
+// This is the mechanism that makes an unverified field table survivable. A name
+// the SDK does not know is reported asynchronously, long after the call; without
+// this the field would still be missing from every record and every field after
+// it would decode one slot out of place.
+func (sc *simConnect) facilityException(sendID, code uint32) string {
+	sc.sendsMu.Lock()
+	info, ok := sc.facSends[sendID]
+	sc.sendsMu.Unlock()
+	if !ok {
+		return ""
+	}
+	switch {
+	case info.field != nil:
+		if info.field.rejected {
+			return ""
+		}
+		info.field.rejected = true
+		return fmt.Sprintf("\n  → facility field %q switched off for this session; "+
+			"every other field still decodes", info.field.name)
+	case info.request != 0 && sc.fac != nil:
+		name := sc.fac.failBlock(info.request, exceptionName(code))
+		if name == "" {
+			return ""
+		}
+		return fmt.Sprintf("\n  → airport block %s failed; the rest of the airport is unaffected", name)
+	}
+	return ""
+}
+
+func (sc *simConnect) defineFacilities() error {
+	if sc.addToFacilityDefinition.Find() != nil || sc.requestFacilityData.Find() != nil {
+		return errors.New("this SimConnect.dll has no Facility Data API — " +
+			"it predates MSFS. Telemetry is unaffected")
+	}
+	for i, d := range sc.facDefs {
+		d.id = uint32(facilityDefineBase + i)
+		add := func(token string, f *facField) error {
+			name, err := syscall.BytePtrFromString(token)
+			if err != nil {
+				return err
+			}
+			r, _, _ := sc.addToFacilityDefinition.Call(
+				sc.handle, uintptr(d.id), uintptr(unsafe.Pointer(name)),
+			)
+			if int32(r) < 0 {
+				return fmt.Errorf("AddToFacilityDefinition(%s, %q) failed (0x%X)",
+					d.label(), token, uint32(r))
+			}
+			sc.noteFacility(
+				fmt.Sprintf("AddToFacilityDefinition(%s, %q)", d.label(), token),
+				facilitySend{field: f})
+			return nil
+		}
+		if err := add("OPEN AIRPORT", nil); err != nil {
+			return err
+		}
+		for _, f := range d.root {
+			if err := add(f.name, f); err != nil {
+				return err
+			}
+		}
+		if d.block != "" {
+			if err := add("OPEN "+d.block, nil); err != nil {
+				return err
+			}
+			for _, f := range d.fields {
+				if err := add(f.name, f); err != nil {
+					return err
+				}
+			}
+			if err := add("CLOSE "+d.block, nil); err != nil {
+				return err
+			}
+		}
+		if err := add("CLOSE AIRPORT", nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// requestFacility asks for one block of one airport.
+//
+// The region argument is left empty, which asks SimConnect to match on ICAO
+// alone. Idents repeat worldwide, so the region that comes back in the AIRPORT
+// record is carried in the document — an app showing a diagram for the wrong
+// continent's KSFO should be able to say so.
+func (sc *simConnect) requestFacility(defID, reqID uint32, icao string) error {
+	ident, err := syscall.BytePtrFromString(icao)
+	if err != nil {
+		return err
+	}
+	region, err := syscall.BytePtrFromString("")
+	if err != nil {
+		return err
+	}
+	r, _, _ := sc.requestFacilityData.Call(
+		sc.handle,
+		uintptr(defID),
+		uintptr(reqID),
+		uintptr(unsafe.Pointer(ident)),
+		uintptr(unsafe.Pointer(region)),
+	)
+	if int32(r) < 0 {
+		return fmt.Errorf("RequestFacilityData(%s, def %d) failed (0x%X)", icao, defID, uint32(r))
+	}
+	sc.noteFacility(
+		fmt.Sprintf("RequestFacilityData(%s, def %d, req %d)", icao, defID, reqID),
+		facilitySend{request: reqID})
+	return nil
+}
+
+// stepFacility advances the extraction. Called once per dispatch-loop iteration
+// and ONLY from there: SimConnect is not thread-safe and the handle belongs to
+// that loop, so the HTTP goroutines hand work over on a channel and never make a
+// call themselves. This is the same accumulate-then-publish shape the traffic
+// sweep uses, for the same reason.
+func (sc *simConnect) stepFacility(now time.Time) {
+	f := sc.fac
+	if f == nil {
+		return
+	}
+	if f.active != nil {
+		switch {
+		case f.active.complete():
+			f.finish(false)
+		case now.Sub(f.active.started) > facilityTimeout:
+			f.finish(true)
+		}
+		return
+	}
+	select {
+	case job := <-f.jobs:
+		f.begin(sc, job)
+	default:
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Extraction
+// ---------------------------------------------------------------------------
+
+type facRecord struct {
+	n []float64 // numeric fields, by field index; NaN for a string or a rejected field
+	s []string  // string fields, by field index
+}
+
+func (r facRecord) num(idx map[string]int, name string) float64 {
+	i, ok := idx[name]
+	if !ok || i >= len(r.n) {
+		return math.NaN()
+	}
+	return r.n[i]
+}
+
+func (r facRecord) val(idx map[string]int, name string) float64 {
+	v := r.num(idx, name)
+	if math.IsNaN(v) {
+		return 0
+	}
+	return v
+}
+
+func (r facRecord) int(idx map[string]int, name string) int {
+	return int(r.val(idx, name))
+}
+
+func (r facRecord) text(idx map[string]int, name string) string {
+	i, ok := idx[name]
+	if !ok || i >= len(r.s) {
+		return ""
+	}
+	return r.s[i]
+}
+
+type facilityBlock struct {
+	def     *facilityDefinition
+	request uint32
+	root    []facRecord
+	records []facRecord
+	done    bool
+	failed  string
+	// One warning per distinct problem, not one per record: a wrong layout
+	// produces thousands of identical complaints otherwise.
+	noted map[string]bool
+	warns []string
+	// The SIMCONNECT_FACILITY_DATA_TYPE the simulator actually used for this
+	// block. Never relied on — carried so that the enum stops being a guess after
+	// the first `?raw=1`.
+	simType uint32
+}
+
+func (b *facilityBlock) note(problem string) {
+	if b.noted[problem] {
+		return
+	}
+	b.noted[problem] = true
+	b.warns = append(b.warns, b.def.label()+": "+problem)
+}
+
+type facilityExtraction struct {
+	job     *facilityJob
+	icao    string
+	started time.Time
+	blocks  map[uint32]*facilityBlock
+	order   []*facilityBlock
+}
+
+func (e *facilityExtraction) complete() bool {
+	for _, b := range e.order {
+		if !b.done {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *facilityExtraction) block(name string) *facilityBlock {
+	for _, b := range e.order {
+		if b.def.block == name {
+			return b
+		}
+	}
+	return nil
+}
+
+// anyRecords reports whether the simulator said anything at all about this
+// ident. Nothing at all, at the deadline, means the scenery does not have the
+// airport — which is a 404, not a timeout.
+func (e *facilityExtraction) anyRecords() bool {
+	for _, b := range e.order {
+		if len(b.root) > 0 || len(b.records) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *facilityService) begin(sc *simConnect, job *facilityJob) {
+	ex := &facilityExtraction{
+		job:     job,
+		icao:    job.icao,
+		started: time.Now(),
+		blocks:  map[uint32]*facilityBlock{},
+	}
+	for _, d := range sc.facDefs {
+		f.requestSeq++
+		req := uint32(facilityRequestBase) + f.requestSeq
+		b := &facilityBlock{def: d, request: req, noted: map[string]bool{}}
+		if err := sc.requestFacility(d.id, req, job.icao); err != nil {
+			b.done, b.failed = true, err.Error()
+		}
+		ex.blocks[req] = b
+		ex.order = append(ex.order, b)
+	}
+	f.active = ex
+	fmt.Printf("  airport %s: asking the simulator\n", job.icao)
+}
+
+// failBlock marks the block behind a request ID as failed, from the exception
+// handler. Returns the block's label, or "" if the request is not ours.
+func (f *facilityService) failBlock(request uint32, why string) string {
+	ex := f.active
+	if ex == nil {
+		return ""
+	}
+	b, ok := ex.blocks[request]
+	if !ok {
+		return ""
+	}
+	if !b.done {
+		b.done, b.failed = true, why
+	}
+	return b.def.label()
+}
+
+// consume takes one dispatched message that is not own-aircraft data, traffic,
+// an exception, an open or a quit, and decides whether it is facility data.
+//
+// The test is structural rather than a hard-coded SIMCONNECT_RECV_ID, because
+// that enum's numeric values differ across SDK versions and cannot be checked
+// from here. Both facility messages carry a request ID as their first field
+// after the common header, and this bridge's facility request IDs start at 301
+// and are never reused — so a message whose word at offset 12 matches an
+// outstanding facility request is facility data and nothing else can be. The
+// END marker is the only one that is exactly 16 bytes long.
+func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
+	ex := f.active
+	if ex == nil || size < facilityEndSize {
+		return
+	}
+	request := *(*uint32)(unsafe.Add(base, 12))
+	blk, ok := ex.blocks[request]
+	if !ok {
+		return
+	}
+
+	if size == facilityEndSize {
+		if f.recvEnd != recvID {
+			f.recvEnd = recvID
+			fmt.Printf("  facility END messages arrive as SIMCONNECT_RECV_ID %d\n", recvID)
+		}
+		blk.done = true
+		return
+	}
+	if size < facilityDataHead {
+		return
+	}
+	if f.recvData != recvID {
+		f.recvData = recvID
+		fmt.Printf("  facility DATA messages arrive as SIMCONNECT_RECV_ID %d\n", recvID)
+	}
+	if blk.done {
+		return // a straggler after END; never appended, so a record cannot arrive twice
+	}
+
+	// ParentUniqueRequestId is 0 only for the root of the tree, which is the
+	// AIRPORT block this definition opened. Everything else is the one child
+	// block this definition declared — which is why there is one definition per
+	// block type and why the Type enum is never consulted.
+	parent := *(*uint32)(unsafe.Add(base, 20))
+	blk.simType = *(*uint32)(unsafe.Add(base, 24))
+
+	fields, into := blk.def.fields, &blk.records
+	if parent == 0 || blk.def.block == "" {
+		fields, into = blk.def.root, &blk.root
+	}
+	rec, problem, ok := decodeRecord(unsafe.Add(base, facilityDataHead), int(size)-facilityDataHead, fields)
+	if problem != "" {
+		blk.note(problem)
+	}
+	if !ok {
+		return
+	}
+	*into = append(*into, rec)
+}
+
+// decodeRecord unpacks one record against a field layout.
+//
+// The length check is the load-bearing part. Field names and widths here are
+// read off the SDK documentation and cannot be verified from this machine, so
+// the record's own size is the only independent evidence that the layout is
+// right. A mismatch that can be explained by the trailing string being a
+// different width than declared is repaired — that is the single most likely
+// error and the only one that is safe to absorb, because every fixed-width field
+// sits ahead of it. Anything else is refused with a named warning, because
+// decoding a shifted record produces coordinates that look plausible and are
+// wrong, which is the worst outcome available.
+func decodeRecord(base unsafe.Pointer, payload int, fs []*facField) (facRecord, string, bool) {
+	live := make([]*facField, 0, len(fs))
+	for _, f := range fs {
+		if !f.rejected {
+			live = append(live, f)
+		}
+	}
+	sizes := make([]int, len(live))
+	want := 0
+	for i, f := range live {
+		sizes[i] = f.size
+		want += f.size
+	}
+
+	problem := ""
+	if payload != want {
+		last := len(live) - 1
+		fixed := want
+		if last >= 0 {
+			fixed = want - sizes[last]
+		}
+		if last >= 0 && live[last].kind == fStr && payload > fixed {
+			problem = fmt.Sprintf("record is %d bytes, layout expects %d — "+
+				"trailing string %s read as %d bytes instead of %d",
+				payload, want, live[last].name, payload-fixed, sizes[last])
+			sizes[last] = payload - fixed
+		} else {
+			return facRecord{}, fmt.Sprintf("record is %d bytes, layout expects %d — "+
+				"block skipped; a field name or width in the table is wrong", payload, want), false
+		}
+	}
+
+	rec := facRecord{n: make([]float64, len(fs)), s: make([]string, len(fs))}
+	off, li := 0, 0
+	for i, f := range fs {
+		if f.rejected {
+			rec.n[i] = math.NaN()
+			continue
+		}
+		size := sizes[li]
+		li++
+		switch f.kind {
+		case fF64:
+			rec.n[i] = *(*float64)(unsafe.Add(base, off))
+		case fF32:
+			rec.n[i] = float64(*(*float32)(unsafe.Add(base, off)))
+		case fI32:
+			rec.n[i] = float64(*(*int32)(unsafe.Add(base, off)))
+		case fStr:
+			rec.n[i] = math.NaN()
+			rec.s[i] = cstring(base, off, size)
+		}
+		off += size
+	}
+	return rec, problem, true
+}
+
+func cstring(base unsafe.Pointer, off, size int) string {
+	if size <= 0 {
+		return ""
+	}
+	b := make([]byte, size)
+	copy(b, unsafe.Slice((*byte)(unsafe.Add(base, off)), size))
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func (f *facilityService) finish(timedOut bool) {
+	ex := f.active
+	f.active = nil
+	if ex == nil {
+		return
+	}
+	reply := func(res facilityResult) {
+		select {
+		case ex.job.reply <- res:
+		default:
+		}
+	}
+
+	if timedOut {
+		// Nothing at all came back: the scenery has never heard of this ident.
+		// Something came back but not all of it: the extraction really did stall,
+		// and a half-delivered taxi network must never be served — it renders as a
+		// complete diagram of an airport that does not exist.
+		if !ex.anyRecords() {
+			f.recordMiss(ex.icao)
+			fmt.Printf("  airport %s: the simulator does not have it\n", ex.icao)
+			reply(facilityResult{status: http.StatusNotFound,
+				err: errors.New("airport not found in loaded scenery")})
+			return
+		}
+		fmt.Printf("  airport %s: extraction timed out — not serving a partial airport\n", ex.icao)
+		reply(facilityResult{status: http.StatusGatewayTimeout,
+			err: errors.New("extraction timed out before the simulator finished")})
+		return
+	}
+
+	doc, raw := ex.build()
+	if doc == nil {
+		// The airport block itself failed — a rejected request, not a missing
+		// airport. Saying "not found" would send the owner looking at the scenery
+		// instead of at the message the simulator actually sent.
+		if b := ex.block(""); b != nil && b.failed != "" {
+			fmt.Printf("  airport %s: the AIRPORT request failed — %s\n", ex.icao, b.failed)
+			reply(facilityResult{status: http.StatusServiceUnavailable,
+				err: fmt.Errorf("the simulator refused the airport request: %s", b.failed)})
+			return
+		}
+		f.recordMiss(ex.icao)
+		fmt.Printf("  airport %s: the simulator does not have it\n", ex.icao)
+		reply(facilityResult{status: http.StatusNotFound,
+			err: errors.New("airport not found in loaded scenery")})
+		return
+	}
+	entry := &cachedAirport{doc: doc, raw: raw}
+	f.store(entry)
+	incomplete := ""
+	if !doc.Complete {
+		incomplete = "  (INCOMPLETE — read the warnings before drawing it)"
+	}
+	fmt.Printf("  airport %s: %s, %d runways, %d frequencies, %d taxi paths, %d parking%s\n",
+		doc.ICAO, doc.Airport.Name, len(doc.Runways), len(doc.Frequencies),
+		doc.Airport.Counts.TaxiPaths, doc.Airport.Counts.TaxiParkings, incomplete)
+	reply(facilityResult{entry: entry, status: http.StatusOK})
+}
+
+// ---------------------------------------------------------------------------
+// The document
+//
+// Units and conventions, decided once and stated here because half of them are
+// conversions and every conversion is somewhere to make a silent mistake:
+//
+//   - Feet, degrees and degrees TRUE throughout. magVarDeg is carried at the
+//     airport level and the magnetic conversion is done in the app, matching how
+//     XATT's true heading is already handled.
+//   - The `points` array is LAT FIRST. That is deliberately the opposite of
+//     XGPS, which is longitude-first only because ForeFlight's spec says so.
+//     Every geographic type this feeds — MapFeatures.Airport(latitude:longitude:),
+//     AirspaceShape.ring — is lat-first, and matching the consumer beats matching
+//     an unrelated wire format. Every other coordinate uses named "lat"/"lon"
+//     keys, so `points` is the single place the order is implicit.
+//   - Every coded field carries the integer SimConnect returned AND this file's
+//     name for it: "surface": 0, "surfaceName": "CONCRETE". The enum tables here
+//     cannot be verified from this machine, so a mis-mapped value has to be
+//     correctable from the iPad side without a new bridge build, and a value
+//     never seen before degrades to a number rather than to a confident wrong
+//     label.
+// ---------------------------------------------------------------------------
+
+type facilityDoc struct {
+	Schema      int    `json:"schema"`
+	ICAO        string `json:"icao"`
+	Source      string `json:"source"`
+	Bridge      string `json:"bridge"`
+	ExtractedAt string `json:"extractedAt"`
+
+	// False when the records that arrived do not match the counts the AIRPORT
+	// block declared. The document is still served — the counts are themselves
+	// unverified — but nothing should draw a diagram from it without saying so.
+	Complete bool `json:"complete"`
+
+	Airport     airportDoc   `json:"airport"`
+	Frequencies []freqDoc    `json:"frequencies"`
+	Runways     []runwayDoc  `json:"runways"`
+	Helipads    []helipadDoc `json:"helipads"`
+	Taxi        *taxiDoc     `json:"taxi,omitempty"`
+	Warnings    []string     `json:"warnings"`
+	Raw         *rawBlocks   `json:"raw,omitempty"`
+}
+
+type latLon struct {
+	Lat float64 `json:"lat"`
+	Lon float64 `json:"lon"`
+}
+
+type towerDoc struct {
+	Lat         float64 `json:"lat"`
+	Lon         float64 `json:"lon"`
+	ElevationFt float64 `json:"elevationFt"`
+}
+
+type countsDoc struct {
+	Runways      int `json:"runways"`
+	Frequencies  int `json:"frequencies"`
+	Helipads     int `json:"helipads"`
+	TaxiPoints   int `json:"taxiPoints"`
+	TaxiPaths    int `json:"taxiPaths"`
+	TaxiNames    int `json:"taxiNames"`
+	TaxiParkings int `json:"taxiParkings"`
+}
+
+type airportDoc struct {
+	Name        string  `json:"name"`
+	Lat         float64 `json:"lat"`
+	Lon         float64 `json:"lon"`
+	ElevationFt float64 `json:"elevationFt"`
+	MagVarDeg   float64 `json:"magVarDeg"`
+	Region      string  `json:"region"`
+
+	Tower                *towerDoc `json:"tower,omitempty"`
+	TransitionAltitudeFt *float64  `json:"transitionAltitudeFt"`
+
+	// What arrived, and what the AIRPORT block said should arrive.
+	Counts   countsDoc  `json:"counts"`
+	Declared *countsDoc `json:"declared,omitempty"`
+}
+
+type freqDoc struct {
+	Type     int     `json:"type"`
+	TypeName string  `json:"typeName"`
+	Name     string  `json:"name"`
+	MHz      float64 `json:"mhz"`
+}
+
+type runwayEndDoc struct {
+	Ident       string  `json:"ident"`
+	Number      int     `json:"number"`
+	Designator  string  `json:"designator"`
+	HeadingTrue float64 `json:"headingTrue"`
+	// Physical end of pavement. The RUNWAY block carries no displaced-threshold
+	// field, so this is where the concrete starts, NOT where the numbers are
+	// painted. At a field with significant displacement the two differ.
+	Threshold latLon `json:"threshold"`
+	End       latLon `json:"end"`
+	ILSIcao   string `json:"ilsIcao,omitempty"`
+}
+
+type runwayDoc struct {
+	Lat               float64      `json:"lat"`
+	Lon               float64      `json:"lon"`
+	ElevationFt       float64      `json:"elevationFt"`
+	HeadingTrue       float64      `json:"headingTrue"`
+	LengthFt          float64      `json:"lengthFt"`
+	WidthFt           float64      `json:"widthFt"`
+	Surface           int          `json:"surface"`
+	SurfaceName       string       `json:"surfaceName"`
+	PatternAltitudeFt float64      `json:"patternAltitudeFt"`
+	SlopeDeg          float64      `json:"slopeDeg"`
+	Primary           runwayEndDoc `json:"primary"`
+	Secondary         runwayEndDoc `json:"secondary"`
+}
+
+type helipadDoc struct {
+	Lat         float64 `json:"lat"`
+	Lon         float64 `json:"lon"`
+	ElevationFt float64 `json:"elevationFt"`
+	HeadingTrue float64 `json:"headingTrue"`
+	LengthFt    float64 `json:"lengthFt"`
+	WidthFt     float64 `json:"widthFt"`
+	Surface     int     `json:"surface"`
+	SurfaceName string  `json:"surfaceName"`
+	Type        int     `json:"type"`
+	TypeName    string  `json:"typeName"`
+}
+
+type parkingDoc struct {
+	Lat         float64 `json:"lat"`
+	Lon         float64 `json:"lon"`
+	RadiusFt    float64 `json:"radiusFt"`
+	HeadingTrue float64 `json:"headingTrue"`
+	Type        int     `json:"type"`
+	TypeName    string  `json:"typeName"`
+	Name        string  `json:"name"`
+	Number      int     `json:"number"`
+	Ident       string  `json:"ident"`
+	// Taxiways that reach this stand, derived from the PARKING-type paths that
+	// end at it. Not a field the SDK supplies.
+	TaxiNames []string `json:"taxiNames"`
+}
+
+type pathDoc struct {
+	Type     int    `json:"type"`
+	TypeName string `json:"typeName"`
+	// Index into taxi.points.
+	From int `json:"from"`
+	// Index into taxi.points, for every kind of path except PARKING.
+	To *int `json:"to,omitempty"`
+	// Index into taxi.parkings, for PARKING paths only. The taxi-point count
+	// that SimConnect adds to the raw index has already been subtracted — the
+	// documented trap is gone at this boundary, and the app's only failure mode
+	// is an out-of-range check in one place.
+	ToParking *int    `json:"toParking,omitempty"`
+	WidthFt   float64 `json:"widthFt"`
+	// The resolved designator, or null for an unnamed path. NOT index 0, and not
+	// "" — the app is never asked to redo the join.
+	Name        *string `json:"name"`
+	NameIndex   int     `json:"nameIndex"`
+	RunwayIdent string  `json:"runwayIdent,omitempty"`
+	Surface     int     `json:"surface"`
+	SurfaceName string  `json:"surfaceName"`
+}
+
+type taxiDoc struct {
+	Names    []string     `json:"names"`
+	Points   [][2]float64 `json:"points"` // LAT FIRST — see the note above
+	Parkings []parkingDoc `json:"parkings"`
+	Paths    []pathDoc    `json:"paths"`
+}
+
+type rawBlock struct {
+	Block string `json:"block"`
+	// The SIMCONNECT_FACILITY_DATA_TYPE the simulator used. Recorded rather than
+	// relied upon; this is how the enum stops being a guess.
+	SimConnectType uint32   `json:"simconnectType"`
+	Fields         []string `json:"fields"`
+	Records        [][]any  `json:"records"`
+	Failed         string   `json:"failed,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
+}
+
+type rawBlocks struct {
+	Note   string     `json:"note"`
+	Blocks []rawBlock `json:"blocks"`
+}
+
+// ---------------------------------------------------------------------------
+
+const (
+	metresToFeet = 3.280839895013123
+	wgs84A       = 6378137.0
+	wgs84F       = 1 / 298.257223563
+)
+
+// metresPerDegree returns the local scale of the tangent plane at a latitude.
+//
+// This is the one place the BIAS_X / BIAS_Z metres become geography, and it
+// happens here rather than in the app for the reason the design gives: it is a
+// transform with an axis and a sign convention, i.e. exactly the class of thing
+// that already cost this project a debugging session, and it is checkable
+// against a known gate on the machine that has the simulator.
+func metresPerDegree(latDeg float64) (perLat, perLon float64) {
+	e2 := wgs84F * (2 - wgs84F)
+	phi := latDeg * math.Pi / 180
+	s := math.Sin(phi)
+	w := math.Sqrt(1 - e2*s*s)
+	rM := wgs84A * (1 - e2) / (w * w * w) // metres per radian of latitude
+	rN := wgs84A / w                      // metres per radian of longitude at the equator of the prime vertical
+	return rM * math.Pi / 180, rN * math.Cos(phi) * math.Pi / 180
+}
+
+func round7(v float64) float64 { return math.Round(v*1e7) / 1e7 }
+
+func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
+	airportBlk := e.block("")
+	if airportBlk == nil || len(airportBlk.root) == 0 {
+		return nil, nil
+	}
+	ai := airportBlk.def.rootIndex
+	a := airportBlk.root[0]
+
+	refLat := a.val(ai, "LATITUDE")
+	refLon := a.val(ai, "LONGITUDE")
+	perLat, perLon := metresPerDegree(refLat)
+
+	// East/north metres from the airport reference to latitude and longitude.
+	// perLon collapses to zero at the poles; no airport is there, but a divide by
+	// zero would produce Inf coordinates rather than an error, so it is guarded.
+	local := func(east, north float64) (float64, float64) {
+		if perLon == 0 || perLat == 0 {
+			return refLat, refLon
+		}
+		return round7(refLat + north/perLat), round7(refLon + east/perLon)
+	}
+
+	doc := &facilityDoc{
+		Schema:      facilitySchema,
+		ICAO:        e.icao,
+		Source:      "MSFS/SimConnect",
+		Bridge:      bridgeVersion,
+		ExtractedAt: time.Now().UTC().Format(time.RFC3339),
+		Frequencies: []freqDoc{},
+		Runways:     []runwayDoc{},
+		Helipads:    []helipadDoc{},
+		Warnings:    []string{},
+	}
+	warn := func(format string, args ...any) {
+		doc.Warnings = append(doc.Warnings, fmt.Sprintf(format, args...))
+	}
+	for _, b := range e.order {
+		if b.failed != "" {
+			warn("%s: %s", b.def.label(), b.failed)
+		}
+		doc.Warnings = append(doc.Warnings, b.warns...)
+	}
+	// A field the simulator refused is missing from every record of its block, and
+	// the app has to be told rather than left to wonder why a value is zero.
+	// Deduplicated by name, because the AIRPORT root stub is repeated in every
+	// definition.
+	rejected := map[string]bool{}
+	for _, b := range e.order {
+		for _, f := range append(append([]*facField{}, b.def.root...), b.def.fields...) {
+			if f.rejected && !rejected[f.name] {
+				rejected[f.name] = true
+				warn("field %s was rejected by SimConnect and is missing from every record", f.name)
+			}
+		}
+	}
+
+	if ident := a.text(ai, "ICAO"); ident != "" && !strings.EqualFold(ident, e.icao) {
+		// Idents repeat worldwide and the request did not pin a region. Saying so
+		// is the difference between a wrong diagram and a known-wrong diagram.
+		warn("requested %s but the simulator answered with %s", e.icao, ident)
+	}
+
+	doc.Airport = airportDoc{
+		Name:        a.text(ai, "NAME64"),
+		Lat:         round7(refLat),
+		Lon:         round7(refLon),
+		ElevationFt: a.val(ai, "ALTITUDE") * metresToFeet,
+		MagVarDeg:   a.val(ai, "MAGVAR"),
+		Region:      a.text(ai, "REGION"),
+	}
+	if tLat, tLon := a.num(ai, "TOWER_LATITUDE"), a.num(ai, "TOWER_LONGITUDE"); !math.IsNaN(tLat) &&
+		!math.IsNaN(tLon) && (tLat != 0 || tLon != 0) {
+		doc.Airport.Tower = &towerDoc{
+			Lat: round7(tLat), Lon: round7(tLon),
+			ElevationFt: a.val(ai, "TOWER_ALTITUDE") * metresToFeet,
+		}
+	}
+	if ta := a.num(ai, "TRANSITION_ALTITUDE"); !math.IsNaN(ta) && ta > 0 {
+		ft := ta * metresToFeet
+		doc.Airport.TransitionAltitudeFt = &ft
+	}
+
+	// --- Frequencies -------------------------------------------------------
+	if b := e.block("FREQUENCY"); b != nil {
+		fi := b.def.childIndex
+		for _, r := range b.records {
+			t := r.int(fi, "TYPE")
+			doc.Frequencies = append(doc.Frequencies, freqDoc{
+				Type:     t,
+				TypeName: frequencyTypeName(t),
+				Name:     r.text(fi, "NAME"),
+				// SimConnect answers in whole hertz. The conversion happens here,
+				// at the parse boundary, so no display code ever holds Hz.
+				MHz: math.Round(r.val(fi, "FREQUENCY")/1e3) / 1e3,
+			})
+		}
+	}
+
+	// --- Runways -----------------------------------------------------------
+	if b := e.block("RUNWAY"); b != nil {
+		ri := b.def.childIndex
+		radiansLooking := len(b.records) > 1
+		for _, r := range b.records {
+			lat, lon := r.val(ri, "LATITUDE"), r.val(ri, "LONGITUDE")
+			hdg := norm360(r.val(ri, "HEADING"))
+			lengthM := r.val(ri, "LENGTH")
+			surface := r.int(ri, "SURFACE")
+			if math.Abs(r.val(ri, "HEADING")) > 6.3 {
+				radiansLooking = false
+			}
+
+			// Threshold and departure end, half a runway either side of the centre
+			// along the heading. SimConnect's RUNWAY latitude/longitude is the
+			// CENTRE — treating it as the approach end puts the whole rectangle
+			// half a runway out of place, which at a 12,000 ft field is a mile.
+			half := lengthM / 2
+			dLat := half * math.Cos(hdg*math.Pi/180) / nonZero(perLat)
+			dLon := half * math.Sin(hdg*math.Pi/180) / nonZero(perLon)
+
+			pNum, pDes := r.int(ri, "PRIMARY_NUMBER"), r.int(ri, "PRIMARY_DESIGNATOR")
+			sNum, sDes := r.int(ri, "SECONDARY_NUMBER"), r.int(ri, "SECONDARY_DESIGNATOR")
+
+			doc.Runways = append(doc.Runways, runwayDoc{
+				Lat: round7(lat), Lon: round7(lon),
+				ElevationFt:       r.val(ri, "ALTITUDE") * metresToFeet,
+				HeadingTrue:       hdg,
+				LengthFt:          lengthM * metresToFeet,
+				WidthFt:           r.val(ri, "WIDTH") * metresToFeet,
+				Surface:           surface,
+				SurfaceName:       surfaceName(surface),
+				PatternAltitudeFt: r.val(ri, "PATTERN_ALTITUDE") * metresToFeet,
+				SlopeDeg:          r.val(ri, "SLOPE"),
+				Primary: runwayEndDoc{
+					Ident: runwayIdent(pNum, pDes), Number: pNum,
+					Designator:  designatorName(pDes),
+					HeadingTrue: hdg,
+					Threshold:   latLon{round7(lat - dLat), round7(lon - dLon)},
+					End:         latLon{round7(lat + dLat), round7(lon + dLon)},
+					ILSIcao:     r.text(ri, "PRIMARY_ILS_ICAO"),
+				},
+				Secondary: runwayEndDoc{
+					Ident: runwayIdent(sNum, sDes), Number: sNum,
+					Designator:  designatorName(sDes),
+					HeadingTrue: norm360(hdg + 180),
+					Threshold:   latLon{round7(lat + dLat), round7(lon + dLon)},
+					End:         latLon{round7(lat - dLat), round7(lon - dLon)},
+					ILSIcao:     r.text(ri, "SECONDARY_ILS_ICAO"),
+				},
+			})
+		}
+		if radiansLooking {
+			// Several runways and not one heading above 6.3: either every runway at
+			// this field points within six degrees of north, or HEADING is in
+			// radians. The second is far likelier and produces a diagram rotated by
+			// an arbitrary amount, which looks like an airport.
+			warn("every runway heading is below 6.3 — HEADING may be RADIANS, not degrees")
+		}
+	}
+
+	// --- Helipads ----------------------------------------------------------
+	if b := e.block("HELIPAD"); b != nil {
+		hi := b.def.childIndex
+		for _, r := range b.records {
+			t := r.int(hi, "TYPE")
+			s := r.int(hi, "SURFACE")
+			doc.Helipads = append(doc.Helipads, helipadDoc{
+				Lat: round7(r.val(hi, "LATITUDE")), Lon: round7(r.val(hi, "LONGITUDE")),
+				ElevationFt: r.val(hi, "ALTITUDE") * metresToFeet,
+				HeadingTrue: norm360(r.val(hi, "HEADING")),
+				LengthFt:    r.val(hi, "LENGTH") * metresToFeet,
+				WidthFt:     r.val(hi, "WIDTH") * metresToFeet,
+				Surface:     s, SurfaceName: surfaceName(s),
+				Type: t, TypeName: helipadTypeName(t),
+			})
+		}
+	}
+
+	// --- The taxi network --------------------------------------------------
+	pointsBlk := e.block("TAXI_POINT")
+	pathsBlk := e.block("TAXI_PATH")
+	namesBlk := e.block("TAXI_NAME")
+	parkBlk := e.block("TAXI_PARKING")
+
+	var names []string
+	if namesBlk != nil {
+		ni := namesBlk.def.childIndex
+		for _, r := range namesBlk.records {
+			names = append(names, r.text(ni, "NAME"))
+		}
+	}
+
+	var localPoints []localPoint
+	var points [][2]float64
+	if pointsBlk != nil {
+		pi := pointsBlk.def.childIndex
+		for _, r := range pointsBlk.records {
+			east, north := r.val(pi, "BIAS_X"), r.val(pi, "BIAS_Z")
+			localPoints = append(localPoints, localPoint{east, north})
+			lat, lon := local(east, north)
+			points = append(points, [2]float64{lat, lon}) // LAT FIRST
+		}
+	}
+
+	var parkings []parkingDoc
+	if parkBlk != nil {
+		qi := parkBlk.def.childIndex
+		for _, r := range parkBlk.records {
+			lat, lon := local(r.val(qi, "BIAS_X"), r.val(qi, "BIAS_Z"))
+			t := r.int(qi, "TYPE")
+			nameCode := r.int(qi, "NAME")
+			number := r.int(qi, "NUMBER")
+			label := parkingNameLabel(nameCode)
+			ident := strings.TrimSpace(label)
+			if number > 0 {
+				ident = strings.TrimSpace(label + " " + strconv.Itoa(number))
+			}
+			parkings = append(parkings, parkingDoc{
+				Lat: lat, Lon: lon,
+				RadiusFt:    r.val(qi, "RADIUS") * metresToFeet,
+				HeadingTrue: norm360(r.val(qi, "HEADING")),
+				Type:        t, TypeName: parkingTypeName(t),
+				Name: label, Number: number, Ident: ident,
+				TaxiNames: []string{},
+			})
+		}
+	}
+
+	var paths []pathDoc
+	parkingServedBy := make([]map[string]bool, len(parkings))
+	if pathsBlk != nil {
+		ti := pathsBlk.def.childIndex
+		droppedRange, droppedParking := 0, 0
+		parkingOffsetNoted := false
+		for _, r := range pathsBlk.records {
+			kind := r.int(ti, "TYPE")
+			start := r.int(ti, "START")
+			end := r.int(ti, "END")
+			nameIndex := r.int(ti, "NAME_INDEX")
+			surface := r.int(ti, "SURFACE")
+
+			if start < 0 || start >= len(points) {
+				droppedRange++
+				continue
+			}
+
+			p := pathDoc{
+				Type: kind, TypeName: pathTypeName(kind),
+				From:      start,
+				WidthFt:   r.val(ti, "WIDTH") * metresToFeet,
+				NameIndex: nameIndex,
+				Surface:   surface, SurfaceName: surfaceName(surface),
+			}
+
+			// THE JOIN THAT CATCHES PEOPLE OUT, done here rather than in the app.
+			// Index 0 is conventionally the empty name, so it is reported as
+			// "unnamed" — null, never "" and never index 0 used as a fallback. An
+			// index outside the list is also null, because a wrong designator on a
+			// taxiway is worse than no designator: it is what a pilot reads back.
+			if nameIndex > 0 && nameIndex < len(names) && names[nameIndex] != "" {
+				n := names[nameIndex]
+				p.Name = &n
+			}
+
+			if kind == taxiPathParking {
+				// The second documented trap: for a PARKING path, END indexes the
+				// PARKING list, offset by the number of taxi points. Both hypotheses
+				// are tried, because the offset is documented but unverified here,
+				// and which one was used is reported once.
+				idx := end - len(points)
+				switch {
+				case idx >= 0 && idx < len(parkings):
+					// The documented behaviour. Recorded so the airport commits to
+					// one convention: once the offset has resolved a path, a later
+					// path that does not fit it is out of range, not a second
+					// convention. Mixing the two would silently invent stands.
+					parkingOffsetNoted = true
+				case !parkingOffsetNoted && end >= 0 && end < len(parkings):
+					idx = end
+					parkingOffsetNoted = true
+					warn("PARKING path END indexes the parking list DIRECTLY, " +
+						"without the taxi-point offset — verify a stand position before trusting it")
+				default:
+					// Dropped, never clamped: a clamped index draws a segment running
+					// to a real point somewhere else on the field, which reads as
+					// corrupt geometry rather than as a join bug.
+					droppedParking++
+					continue
+				}
+				p.ToParking = &idx
+				if p.Name != nil {
+					if parkingServedBy[idx] == nil {
+						parkingServedBy[idx] = map[string]bool{}
+					}
+					parkingServedBy[idx][*p.Name] = true
+				}
+			} else {
+				if end < 0 || end >= len(points) {
+					droppedRange++
+					continue
+				}
+				to := end
+				p.To = &to
+			}
+
+			if kind == taxiPathRunway {
+				p.RunwayIdent = runwayIdent(r.int(ti, "NUMBER"), r.int(ti, "DESIGNATOR"))
+			}
+			paths = append(paths, p)
+		}
+		if droppedRange > 0 {
+			warn("%d taxi paths dropped: an endpoint indexed outside the taxi-point list", droppedRange)
+		}
+		if droppedParking > 0 {
+			warn("%d parking paths dropped: the end index matched neither the offset nor the direct parking list", droppedParking)
+		}
+	}
+	for i := range parkings {
+		if parkingServedBy[i] == nil {
+			continue
+		}
+		for n := range parkingServedBy[i] {
+			parkings[i].TaxiNames = append(parkings[i].TaxiNames, n)
+		}
+		sort.Strings(parkings[i].TaxiNames)
+	}
+
+	// A field with no taxi network omits `taxi` entirely, which is a valid and
+	// cacheable answer — most small strips have none. It is not the same as a
+	// failed fetch, and the app must not confuse the two.
+	if len(points) > 0 || len(paths) > 0 || len(parkings) > 0 {
+		if points == nil {
+			points = [][2]float64{}
+		}
+		doc.Taxi = &taxiDoc{
+			Names:    orEmptyStrings(names),
+			Points:   points,
+			Parkings: orEmptyParkings(parkings),
+			Paths:    orEmptyPaths(paths),
+		}
+	}
+
+	// --- The frame self-check ----------------------------------------------
+	if msg := checkTaxiFrame(doc.Runways, localPoints, paths, refLat, refLon, perLat, perLon); msg != "" {
+		warn("%s", msg)
+	}
+
+	// --- Counts, and whether this is the whole airport ----------------------
+	doc.Airport.Counts = countsDoc{
+		Runways:      len(doc.Runways),
+		Frequencies:  len(doc.Frequencies),
+		Helipads:     len(doc.Helipads),
+		TaxiPoints:   len(points),
+		TaxiPaths:    len(paths),
+		TaxiNames:    len(names),
+		TaxiParkings: len(parkings),
+	}
+	declared := countsDoc{
+		Runways:      a.int(ai, "N_RUNWAYS"),
+		Frequencies:  a.int(ai, "N_FREQUENCIES"),
+		Helipads:     a.int(ai, "N_HELIPADS"),
+		TaxiPoints:   a.int(ai, "N_TAXI_POINTS"),
+		TaxiPaths:    a.int(ai, "N_TAXI_PATHS"),
+		TaxiNames:    a.int(ai, "N_TAXI_NAMES"),
+		TaxiParkings: a.int(ai, "N_TAXI_PARKINGS"),
+	}
+	doc.Airport.Declared = &declared
+	doc.Complete = true
+	// Paths are excluded from the comparison because this file legitimately drops
+	// unresolvable ones; every other count should match exactly.
+	for _, c := range []struct {
+		what      string
+		got, want int
+	}{
+		{"runways", doc.Airport.Counts.Runways, declared.Runways},
+		{"frequencies", doc.Airport.Counts.Frequencies, declared.Frequencies},
+		{"helipads", doc.Airport.Counts.Helipads, declared.Helipads},
+		{"taxi points", doc.Airport.Counts.TaxiPoints, declared.TaxiPoints},
+		{"taxi names", doc.Airport.Counts.TaxiNames, declared.TaxiNames},
+		{"parking stands", doc.Airport.Counts.TaxiParkings, declared.TaxiParkings},
+	} {
+		if c.want > 0 && c.got != c.want {
+			warn("%d %s arrived but the airport declares %d", c.got, c.what, c.want)
+			doc.Complete = false
+		}
+	}
+
+	var raw *rawBlocks
+	if e.job != nil && e.job.raw {
+		raw = e.rawBlocks()
+	}
+	return doc, raw
+}
+
+func nonZero(v float64) float64 {
+	if v == 0 {
+		return 1
+	}
+	return v
+}
+
+func orEmptyStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+func orEmptyParkings(v []parkingDoc) []parkingDoc {
+	if v == nil {
+		return []parkingDoc{}
+	}
+	return v
+}
+
+func orEmptyPaths(v []pathDoc) []pathDoc {
+	if v == nil {
+		return []pathDoc{}
+	}
+	return v
+}
+
+// checkTaxiFrame decides whether BIAS_X / BIAS_Z were interpreted the right way
+// round, by testing them against something independently known.
+//
+// RUNWAY-type taxi paths run along the runways, and the RUNWAY block gives each
+// runway's centre, heading and length in latitude and longitude — a completely
+// separate source. So: project the runways into the same local metric frame,
+// then score all four sign conventions by how far the runway-path endpoints land
+// from the nearest runway centreline. If the assumed one is not the winner, the
+// diagram would come out mirrored, which at a glance still looks like an
+// airport. That is precisely the failure this is here to make loud.
+//
+// UNVERIFIED either way — this reports what it measured; it does not correct the
+// data, because silently flipping an axis on a heuristic is how a bug becomes
+// permanent.
+// localPoint is a taxi point as the simulator gave it: metres east and north of
+// the airport reference, before the tangent-plane conversion.
+type localPoint struct{ east, north float64 }
+
+func checkTaxiFrame(runways []runwayDoc, localPoints []localPoint,
+	paths []pathDoc, refLat, refLon, perLat, perLon float64) string {
+
+	if len(runways) == 0 || len(localPoints) == 0 || perLat == 0 || perLon == 0 {
+		return ""
+	}
+	type seg struct{ x1, y1, x2, y2 float64 }
+	var segs []seg
+	for _, rw := range runways {
+		cx := (rw.Lon - refLon) * perLon
+		cy := (rw.Lat - refLat) * perLat
+		half := rw.LengthFt / metresToFeet / 2
+		dx := half * math.Sin(rw.HeadingTrue*math.Pi/180)
+		dy := half * math.Cos(rw.HeadingTrue*math.Pi/180)
+		segs = append(segs, seg{cx - dx, cy - dy, cx + dx, cy + dy})
+	}
+
+	var probes []int
+	for _, p := range paths {
+		if p.Type != taxiPathRunway {
+			continue
+		}
+		probes = append(probes, p.From)
+		if p.To != nil {
+			probes = append(probes, *p.To)
+		}
+		if len(probes) >= 200 {
+			break
+		}
+	}
+	if len(probes) < 4 {
+		return "" // not enough runway-type taxi paths to say anything
+	}
+
+	names := [4]string{"BIAS_X east, BIAS_Z north (assumed)", "BIAS_X east, BIAS_Z south",
+		"BIAS_X west, BIAS_Z north", "BIAS_X west, BIAS_Z south"}
+	signs := [4][2]float64{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}
+	var score [4]float64
+	for k, s := range signs {
+		total := 0.0
+		for _, i := range probes {
+			if i < 0 || i >= len(localPoints) {
+				continue
+			}
+			x := localPoints[i].east * s[0]
+			y := localPoints[i].north * s[1]
+			best := math.Inf(1)
+			for _, g := range segs {
+				if d := pointToSegment(x, y, g.x1, g.y1, g.x2, g.y2); d < best {
+					best = d
+				}
+			}
+			total += best
+		}
+		score[k] = total / float64(len(probes))
+	}
+
+	// How far off a centreline a point may sit and still be "on the runway".
+	// A runway is at most about 60 m wide, and a RUNWAY-type taxi path runs down
+	// the middle of it, so this is generous rather than tight.
+	const onRunwayM = 30
+
+	// The assumed frame already puts the pavement on the runways. Nothing to say
+	// — and in particular nothing to say when another convention scores equally,
+	// which happens whenever the field is symmetric about an axis. A ranked
+	// comparison alone would flag every single-runway airport.
+	if score[0] <= onRunwayM {
+		return ""
+	}
+
+	best := 0
+	for k := 1; k < 4; k++ {
+		if score[k] < score[best] {
+			best = k
+		}
+	}
+	// Only speak when another convention is both good in absolute terms and
+	// decisively better than the assumed one. Anything less is noise.
+	if best != 0 && score[best] <= onRunwayM && score[best] < score[0]/4 {
+		return fmt.Sprintf("frame check: taxi coordinates fit '%s' (mean %.0f m from the runway "+
+			"centrelines) far better than the assumed frame (%.0f m) — the diagram is probably "+
+			"mirrored and the sign convention in build() needs correcting",
+			names[best], score[best], score[0])
+	}
+	if score[0] > 200 {
+		// No convention puts the taxiways on the runways. That points at the bias
+		// units, or at the reference point, rather than at the signs.
+		return fmt.Sprintf("frame check: runway-type taxi paths sit a mean %.0f m from the "+
+			"runway centrelines, and no sign convention fixes it (best %.0f m) — BIAS_X/BIAS_Z "+
+			"may not be metres from the airport reference", score[0], score[best])
+	}
+	return ""
+}
+
+func pointToSegment(px, py, x1, y1, x2, y2 float64) float64 {
+	dx, dy := x2-x1, y2-y1
+	if dx == 0 && dy == 0 {
+		return math.Hypot(px-x1, py-y1)
+	}
+	t := ((px-x1)*dx + (py-y1)*dy) / (dx*dx + dy*dy)
+	t = math.Max(0, math.Min(1, t))
+	return math.Hypot(px-(x1+t*dx), py-(y1+t*dy))
+}
+
+func (e *facilityExtraction) rawBlocks() *rawBlocks {
+	out := &rawBlocks{
+		Note: "Unconverted SimConnect fields, in definition order. Debug only: this is " +
+			"how a wrong field name, a wrong width or a mis-mapped enum is identified " +
+			"without a new bridge build.",
+	}
+	for _, b := range e.order {
+		fields := b.def.fields
+		records := b.records
+		if b.def.block == "" {
+			fields, records = b.def.root, b.root
+		}
+		rb := rawBlock{
+			Block:          b.def.label(),
+			SimConnectType: b.simType,
+			Failed:         b.failed,
+			Warnings:       b.warns,
+			Records:        [][]any{},
+		}
+		for _, f := range fields {
+			name := f.name
+			if f.rejected {
+				name += " (REJECTED)"
+			}
+			rb.Fields = append(rb.Fields, name)
+		}
+		// Capped: a large international has thousands of taxi points and the raw
+		// view exists to spot a shifted field, which the first few rows show.
+		for i, r := range records {
+			if i >= 40 {
+				rb.Warnings = append(rb.Warnings,
+					fmt.Sprintf("raw view truncated at 40 of %d records", len(records)))
+				break
+			}
+			row := make([]any, 0, len(fields))
+			for j, f := range fields {
+				if f.kind == fStr {
+					row = append(row, r.s[j])
+				} else if math.IsNaN(r.n[j]) {
+					row = append(row, nil)
+				} else {
+					row = append(row, r.n[j])
+				}
+			}
+			rb.Records = append(rb.Records, row)
+		}
+		out.Blocks = append(out.Blocks, rb)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// The coded fields
+//
+// Every table here is read off the SDK and the legacy BGL format rather than
+// observed, which is exactly why each value is shipped alongside its name: an
+// unrecognised code becomes a number the app can still reason about, and a
+// mis-mapped one can be corrected on the app side without a new bridge build.
+// ---------------------------------------------------------------------------
+
+const (
+	taxiPathTaxi    = 1
+	taxiPathRunway  = 2
+	taxiPathParking = 3
+)
+
+func pathTypeName(v int) string {
+	switch v {
+	case 0:
+		return "NONE"
+	case taxiPathTaxi:
+		return "TAXI"
+	case taxiPathRunway:
+		return "RUNWAY"
+	case taxiPathParking:
+		return "PARKING"
+	case 4:
+		return "PATH"
+	case 5:
+		return "CLOSED"
+	case 6:
+		return "VEHICLE"
+	}
+	return ""
+}
+
+// The surface codes are the long-standing BGL set. The Guide prints eight
+// surface words — Hard, Turf, Sealed, Gravel, Dirt, Soft, Unknown, Water — and
+// the mapping down to those belongs on the app side, where PRODUCT.md's boundary
+// puts the instrument's vocabulary.
+func surfaceName(v int) string {
+	names := []string{
+		"CONCRETE", "GRASS", "WATER", "GRASS_BUMPY", "ASPHALT",
+		"SHORT_GRASS", "LONG_GRASS", "HARD_TURF", "SNOW", "ICE",
+		"URBAN", "FOREST", "DIRT", "CORAL", "GRAVEL",
+		"OIL_TREATED", "STEEL_MATS", "BITUMINOUS", "BRICK", "MACADAM",
+		"PLANKS", "SAND", "SHALE", "TARMAC", "WRIGHT_FLYER_TRACK",
+	}
+	if v >= 0 && v < len(names) {
+		return names[v]
+	}
+	if v == 254 || v == 255 {
+		return "UNKNOWN"
+	}
+	return ""
+}
+
+func frequencyTypeName(v int) string {
+	names := map[int]string{
+		1: "ATIS", 2: "MULTICOM", 3: "UNICOM", 4: "CTAF", 5: "GROUND",
+		6: "TOWER", 7: "CLEARANCE", 8: "APPROACH", 9: "DEPARTURE",
+		10: "CENTER", 11: "FSS", 12: "AWOS", 13: "ASOS",
+		14: "CLEARANCE_PRE_TAXI", 15: "REMOTE_CLEARANCE_DELIVERY",
+	}
+	return names[v]
+}
+
+func helipadTypeName(v int) string {
+	names := []string{"NONE", "H", "SQUARE", "CIRCLE", "MEDICAL"}
+	if v >= 0 && v < len(names) {
+		return names[v]
+	}
+	return ""
+}
+
+func parkingTypeName(v int) string {
+	names := []string{
+		"NONE", "RAMP_GA", "RAMP_GA_SMALL", "RAMP_GA_MEDIUM", "RAMP_GA_LARGE",
+		"RAMP_CARGO", "RAMP_MIL_CARGO", "RAMP_MIL_COMBAT",
+		"GATE_SMALL", "GATE_MEDIUM", "GATE_HEAVY",
+		"DOCK_GA", "FUEL", "VEHICLE", "RAMP_GA_EXTRA", "GATE_EXTRA",
+	}
+	if v >= 0 && v < len(names) {
+		return names[v]
+	}
+	return ""
+}
+
+// parkingNameLabel turns the NAME enum into the words the stand is called by.
+// Codes 12 upward are GATE A through GATE Z, which is why this is generated
+// rather than tabulated.
+func parkingNameLabel(v int) string {
+	base := []string{
+		"", "PARKING", "N PARKING", "NE PARKING", "E PARKING", "SE PARKING",
+		"S PARKING", "SW PARKING", "W PARKING", "NW PARKING", "GATE", "DOCK",
+	}
+	if v >= 0 && v < len(base) {
+		return base[v]
+	}
+	if v >= len(base) && v < len(base)+26 {
+		return "GATE " + string(rune('A'+v-len(base)))
+	}
+	return ""
+}
+
+// designatorName and runwayIdent decode NUMBER + DESIGNATOR into the label
+// painted on the pavement. NUMBER is not always a number: the enum continues
+// past 36 into the compass names used by water and glider runways, which is why
+// this cannot be a simple %02d.
+func designatorName(v int) string {
+	names := []string{"NONE", "LEFT", "RIGHT", "CENTER", "WATER", "A", "B"}
+	if v >= 0 && v < len(names) {
+		return names[v]
+	}
+	return ""
+}
+
+func designatorSuffix(v int) string {
+	switch v {
+	case 1:
+		return "L"
+	case 2:
+		return "R"
+	case 3:
+		return "C"
+	case 4:
+		return "W"
+	case 5:
+		return "A"
+	case 6:
+		return "B"
+	}
+	return ""
+}
+
+func runwayIdent(number, designator int) string {
+	var base string
+	switch {
+	case number >= 1 && number <= 36:
+		base = fmt.Sprintf("%02d", number)
+	case number >= 37 && number <= 44:
+		base = []string{"N", "NE", "E", "SE", "S", "SW", "W", "NW"}[number-37]
+	default:
+		return ""
+	}
+	return base + designatorSuffix(designator)
+}
+
+// ---------------------------------------------------------------------------
+// The service: cache, and the HTTP endpoint
+// ---------------------------------------------------------------------------
+
+type facilityJob struct {
+	icao    string
+	refresh bool
+	raw     bool
+	reply   chan facilityResult
+}
+
+type facilityResult struct {
+	entry  *cachedAirport
+	status int
+	err    error
+}
+
+type cachedAirport struct {
+	doc *facilityDoc
+	// Only present for an airport extracted in this session; a document reloaded
+	// from disk has no raw view, and says so rather than pretending.
+	raw *rawBlocks
+}
+
+type facilityService struct {
+	jobs chan *facilityJob
+
+	// Owned by the dispatch loop, touched by nothing else.
+	active     *facilityExtraction
+	requestSeq uint32
+	recvData   uint32
+	recvEnd    uint32
+
+	mu     sync.Mutex
+	cache  map[string]*cachedAirport
+	misses map[string]time.Time
+
+	cacheDir   string
+	lastSample atomic.Int64
+}
+
+func newFacilityService() *facilityService {
+	f := &facilityService{
+		// Buffered so a handful of concurrent fetches queue rather than block the
+		// HTTP goroutine; the dispatch loop takes one at a time.
+		jobs:   make(chan *facilityJob, 8),
+		cache:  map[string]*cachedAirport{},
+		misses: map[string]time.Time{},
+	}
+	if dir, err := os.UserCacheDir(); err == nil {
+		f.cacheDir = filepath.Join(dir, "g1000-bridge", "airports")
+		os.MkdirAll(f.cacheDir, 0o755)
+	}
+	return f
+}
+
+func (f *facilityService) lookup(icao string) *cachedAirport {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cache[icao]
+}
+
+func (f *facilityService) store(entry *cachedAirport) {
+	f.mu.Lock()
+	f.cache[entry.doc.ICAO] = entry
+	delete(f.misses, entry.doc.ICAO)
+	dir := f.cacheDir
+	f.mu.Unlock()
+
+	// The disk copy is the persistent layer, and it is a plain JSON file on
+	// purpose: the owner can open it in an editor, and deleting the folder is the
+	// escape hatch when an add-on airport replaces the stock one. Scenery carries
+	// no version token, so there is no better invalidation available than
+	// ?refresh=1 and this directory.
+	if dir == "" {
+		return
+	}
+	body, err := json.MarshalIndent(entry.doc, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(dir, entry.doc.ICAO+".json.tmp")
+	final := filepath.Join(dir, entry.doc.ICAO+".json")
+	if os.WriteFile(tmp, body, 0o644) == nil {
+		// Written then renamed, so a cache file is never half a document: a
+		// truncated airport that parses is the same class of failure as a partial
+		// one served over the wire.
+		os.Remove(final)
+		os.Rename(tmp, final)
+	}
+}
+
+func (f *facilityService) loadFromDisk(icao string) *cachedAirport {
+	f.mu.Lock()
+	dir := f.cacheDir
+	f.mu.Unlock()
+	if dir == "" {
+		return nil
+	}
+	body, err := os.ReadFile(filepath.Join(dir, icao+".json"))
+	if err != nil {
+		return nil
+	}
+	var doc facilityDoc
+	if json.Unmarshal(body, &doc) != nil || doc.Schema != facilitySchema || doc.ICAO != icao {
+		return nil
+	}
+	entry := &cachedAirport{doc: &doc}
+	f.mu.Lock()
+	f.cache[icao] = entry
+	f.mu.Unlock()
+	return entry
+}
+
+func (f *facilityService) recordMiss(icao string) {
+	f.mu.Lock()
+	f.misses[icao] = time.Now()
+	f.mu.Unlock()
+}
+
+func (f *facilityService) recentMiss(icao string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	at, ok := f.misses[icao]
+	if !ok {
+		return false
+	}
+	if time.Since(at) > facilityMissTTL {
+		delete(f.misses, icao)
+		return false
+	}
+	return true
+}
+
+func (f *facilityService) cachedIdents() []string {
+	f.mu.Lock()
+	dir := f.cacheDir
+	seen := map[string]bool{}
+	for k := range f.cache {
+		seen[k] = true
+	}
+	f.mu.Unlock()
+	if dir != "" {
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				if name := strings.TrimSuffix(e.Name(), ".json"); name != e.Name() {
+					seen[name] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// fetch resolves one ICAO: memory, then disk, then the simulator.
+func (f *facilityService) fetch(icao string, refresh, raw bool) (*cachedAirport, int, error) {
+	if !refresh {
+		if c := f.lookup(icao); c != nil && (!raw || c.raw != nil) {
+			return c, http.StatusOK, nil
+		}
+		if c := f.loadFromDisk(icao); c != nil && !raw {
+			return c, http.StatusOK, nil
+		}
+		if f.recentMiss(icao) {
+			return nil, http.StatusNotFound, errors.New("airport not found in loaded scenery")
+		}
+	}
+
+	reply := make(chan facilityResult, 1)
+	select {
+	case f.jobs <- &facilityJob{icao: icao, refresh: refresh, raw: raw, reply: reply}:
+	case <-time.After(5 * time.Second):
+		return nil, http.StatusServiceUnavailable, errors.New("bridge busy — too many airport requests queued")
+	}
+	select {
+	case res := <-reply:
+		if res.err != nil {
+			return nil, res.status, res.err
+		}
+		return res.entry, http.StatusOK, nil
+	case <-time.After(facilityTimeout + 20*time.Second):
+		// The dispatch loop should always answer within its own budget; this is
+		// the backstop that stops a wedged loop hanging an HTTP connection open
+		// forever, which the app would read as an indefinite spinner.
+		return nil, http.StatusGatewayTimeout, errors.New("the bridge did not answer in time")
+	}
+}
+
+// validICAO is the gate in front of both SimConnect and the filesystem.
+//
+// The ident becomes a filename, so it is a path-traversal vector: everything
+// outside this character set is refused before the string is used for anything
+// at all. GET /airport/..%2f..%2f… must be a 400, never a file read.
+func validICAO(s string) bool {
+	if len(s) < 2 || len(s) > 8 {
+		return false
+	}
+	for _, c := range s {
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *facilityService) serve() {
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", facilityPort))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "airport data unavailable: could not listen on TCP %d: %v\n",
+			facilityPort, err)
+		return
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", f.handleHealth)
+	mux.HandleFunc("/airport/", f.handleAirport)
+	mux.HandleFunc("/", f.handleIndex)
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go srv.Serve(ln)
+
+	fmt.Printf("Serving airport data on TCP %d:\n", facilityPort)
+	for _, host := range localAddresses() {
+		fmt.Printf("    http://%s:%d/airport/KSFO\n", host, facilityPort)
+	}
+	// Windows prompts on the first TCP bind, and a dismissed prompt fails
+	// silently: telemetry keeps flowing on UDP while this port is unreachable,
+	// which reads as "the app is broken" rather than "a dialog was closed".
+	fmt.Println("  Windows will ask to allow this the first time. If it was declined, curl the")
+	fmt.Println("  localhost URL — that bypasses the firewall and isolates the fault.")
+	if f.cacheDir != "" {
+		fmt.Printf("  Cached airports: %s   (delete a file, or add ?refresh=1, to re-extract)\n", f.cacheDir)
+	}
+}
+
+func localAddresses() []string {
+	out := []string{"localhost"}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return out
+	}
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && !ipn.IP.IsLoopback() && ipn.IP.To4() != nil {
+			out = append(out, ipn.IP.String())
+		}
+	}
+	return out
+}
+
+func (f *facilityService) handleIndex(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	fmt.Fprintf(w, "%s — airport data\n\n", bridgeVersion)
+	fmt.Fprintln(w, "GET /health                     what this is, and what is cached")
+	fmt.Fprintln(w, "GET /airport/KSFO               the whole airport")
+	fmt.Fprintln(w, "GET /airport/KSFO?fields=info   without the taxi network")
+	fmt.Fprintln(w, "GET /airport/KSFO?pretty=1      indented")
+	fmt.Fprintln(w, "GET /airport/KSFO?refresh=1     ignore the cache and re-extract")
+	fmt.Fprintln(w, "GET /airport/KSFO?raw=1         plus the unconverted SimConnect fields")
+	fmt.Fprintln(w, "\nRead-only. There is no write path and there never will be.")
+}
+
+func (f *facilityService) handleHealth(w http.ResponseWriter, r *http.Request) {
+	last := f.lastSample.Load()
+	body, _ := json.MarshalIndent(struct {
+		Bridge   string   `json:"bridge"`
+		Schema   int      `json:"schema"`
+		Sim      bool     `json:"sim"`
+		CacheDir string   `json:"cacheDir"`
+		Cached   []string `json:"cached"`
+	}{
+		Bridge: bridgeVersion,
+		Schema: facilitySchema,
+		// Whether the simulator is actually delivering frames — not merely whether
+		// this program is running. The app has to be able to tell "bridge
+		// reachable, sim asleep" from "bridge unreachable".
+		Sim:      last != 0 && time.Since(time.Unix(0, last)) < 5*time.Second,
+		CacheDir: f.cacheDir,
+		Cached:   f.cachedIdents(),
+	}, "", "  ")
+	writeFacilityJSON(w, r, http.StatusOK, append(body, '\n'))
+}
+
+func (f *facilityService) handleAirport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeFacilityError(w, r, http.StatusMethodNotAllowed, "", "read-only endpoint")
+		return
+	}
+	icao := strings.ToUpper(strings.TrimPrefix(r.URL.Path, "/airport/"))
+	if !validICAO(icao) {
+		writeFacilityError(w, r, http.StatusBadRequest, "",
+			"ident must be 2 to 8 characters, A-Z and 0-9 only")
+		return
+	}
+	q := r.URL.Query()
+	entry, status, err := f.fetch(icao, q.Get("refresh") != "", q.Get("raw") != "")
+	if err != nil {
+		writeFacilityError(w, r, status, icao, err.Error())
+		return
+	}
+	body, err := renderFacility(entry, q.Get("fields") == "info", q.Get("pretty") != "", q.Get("raw") != "")
+	if err != nil {
+		writeFacilityError(w, r, http.StatusInternalServerError, icao, "could not encode the airport")
+		return
+	}
+	writeFacilityJSON(w, r, http.StatusOK, body)
+}
+
+// renderFacility marshals one view of a cached airport.
+//
+// ?fields=info returns the identical document with `taxi` omitted, so the
+// information page and the diagram share one Swift model and one decode path;
+// the airport information view needs about two kilobytes, not four hundred.
+func renderFacility(entry *cachedAirport, infoOnly, pretty, raw bool) ([]byte, error) {
+	view := *entry.doc // shallow copy: only the two pointer fields are altered
+	if infoOnly {
+		view.Taxi = nil
+	}
+	view.Raw = nil
+	if raw {
+		if entry.raw != nil {
+			view.Raw = entry.raw
+		} else {
+			view.Warnings = append(append([]string{}, view.Warnings...),
+				"raw view unavailable: this document came from the cache. Add ?refresh=1 to re-extract with it.")
+		}
+	}
+	if pretty {
+		return json.MarshalIndent(view, "", "  ")
+	}
+	return json.Marshal(view)
+}
+
+// writeFacilityError uses one envelope for every non-2xx, so the app has a
+// single decode path for failure. It never echoes a filesystem path.
+func writeFacilityError(w http.ResponseWriter, r *http.Request, status int, icao, msg string) {
+	body, _ := json.Marshal(struct {
+		Error string `json:"error"`
+		ICAO  string `json:"icao,omitempty"`
+	}{Error: msg, ICAO: icao})
+	writeFacilityJSON(w, r, status, body)
+}
+
+func writeFacilityJSON(w http.ResponseWriter, r *http.Request, status int, body []byte) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+
+	// The ETag is over the body the client would receive uncompressed, so a
+	// second visit to the same field is a 304 whether or not gzip was negotiated.
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+	h.Set("ETag", etag)
+	if status == http.StatusOK && strings.Contains(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	// Gzip roughly quarters a taxi network. URLSession sends Accept-Encoding and
+	// decodes transparently; curl without --compressed does not ask, and still
+	// gets readable text.
+	if status == http.StatusOK && len(body) > 1024 &&
+		strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Vary", "Accept-Encoding")
+		w.WriteHeader(status)
+		zw, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		if err != nil {
+			return
+		}
+		zw.Write(body)
+		zw.Close()
+		return
+	}
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	w.Write(body)
+}
+
+// printFacilityResult backs -airport, which is how the field tables in this file
+// get checked: extract one airport on the machine that has the simulator, and
+// read the raw view for a field that has shifted or an enum that is wrong.
+func printFacilityResult(res facilityResult) {
+	if res.err != nil {
+		fmt.Fprintf(os.Stderr, "\n%d — %v\n", res.status, res.err)
+		pause()
+		return
+	}
+	body, err := renderFacility(res.entry, false, true, true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "could not encode the airport:", err)
+		pause()
+		return
+	}
+	fmt.Println()
+	os.Stdout.Write(body)
+	fmt.Println()
+	if len(res.entry.doc.Warnings) > 0 {
+		fmt.Fprintf(os.Stderr, "\n%d warning(s) — read them before trusting the diagram.\n",
+			len(res.entry.doc.Warnings))
+	}
 }

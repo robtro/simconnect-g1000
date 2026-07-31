@@ -1488,7 +1488,6 @@ func airportFields() []*facField {
 		fld("TOWER_LONGITUDE", fF64, 8),
 		fld("TOWER_ALTITUDE", fF64, 8),
 		fld("MAGVAR", fF32, 4),
-		fld("TRANSITION_ALTITUDE", fF32, 4),
 		// Declared counts. Worth the eight extra names on their own: comparing
 		// them against what actually arrived is the only way to tell a complete
 		// extraction from one that stopped early, and a taxi diagram that is
@@ -1577,9 +1576,13 @@ func buildFacilityDefinitions() []*facilityDefinition {
 			fld("START", fI32, 4),
 			fld("END", fI32, 4),
 			fld("NAME_INDEX", fI32, 4),
-			fld("NUMBER", fI32, 4),     // runway number, when TYPE is RUNWAY
-			fld("DESIGNATOR", fI32, 4), // runway designator, likewise
-			fld("SURFACE", fI32, 4),
+			// RUNWAY_-prefixed, and only meaningful when TYPE is RUNWAY.
+			// Declared as NUMBER/DESIGNATOR first, which SimConnect rejected with
+			// exception 20 — the node's own names carry the prefix.
+			fld("RUNWAY_NUMBER", fI32, 4),
+			fld("RUNWAY_DESIGNATOR", fI32, 4),
+			// TAXI_PATH has no SURFACE field. It was declared here and rejected;
+			// pavement surface is a RUNWAY property, not a path one.
 		}},
 
 		{block: "TAXI_NAME", root: rootStub(), fields: []*facField{
@@ -2405,10 +2408,6 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 			ElevationFt: a.val(ai, "TOWER_ALTITUDE") * metresToFeet,
 		}
 	}
-	if ta := a.num(ai, "TRANSITION_ALTITUDE"); !math.IsNaN(ta) && ta > 0 {
-		ft := ta * metresToFeet
-		doc.Airport.TransitionAltitudeFt = &ft
-	}
 
 	// --- Frequencies -------------------------------------------------------
 	if b := e.block("FREQUENCY"); b != nil {
@@ -2566,7 +2565,6 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 			start := r.int(ti, "START")
 			end := r.int(ti, "END")
 			nameIndex := r.int(ti, "NAME_INDEX")
-			surface := r.int(ti, "SURFACE")
 
 			if start < 0 || start >= len(points) {
 				droppedRange++
@@ -2578,7 +2576,6 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 				From:      start,
 				WidthFt:   r.val(ti, "WIDTH") * metresToFeet,
 				NameIndex: nameIndex,
-				Surface:   surface, SurfaceName: surfaceName(surface),
 			}
 
 			// THE JOIN THAT CATCHES PEOPLE OUT, done here rather than in the app.
@@ -2633,7 +2630,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 			}
 
 			if kind == taxiPathRunway {
-				p.RunwayIdent = runwayIdent(r.int(ti, "NUMBER"), r.int(ti, "DESIGNATOR"))
+				p.RunwayIdent = runwayIdent(r.int(ti, "RUNWAY_NUMBER"), r.int(ti, "RUNWAY_DESIGNATOR"))
 			}
 			paths = append(paths, p)
 		}

@@ -534,9 +534,9 @@ type simConnect struct {
 
 	// The facility calls behind those send IDs, so an exception can be turned
 	// into an action rather than only into a message: a rejected field name
-	// disables that field, and a rejected request fails that block alone.
+	// disables that field, and a rejected request fails the airport it named.
 	facSends map[uint32]facilitySend
-	facDefs  []*facilityDefinition
+	facDef   *facilityDefinition
 	fac      *facilityService
 
 	// Event IDs already mapped, so each name is registered once.
@@ -644,7 +644,7 @@ func dial(appName string) (*simConnect, error) {
 		addToFacilityDefinition: dll.NewProc("SimConnect_AddToFacilityDefinition"),
 		requestFacilityData:     dll.NewProc("SimConnect_RequestFacilityData"),
 		facSends:                map[uint32]facilitySend{},
-		facDefs:                 buildFacilityDefinitions(),
+		facDef:                  buildFacilityDefinition(),
 	}
 
 	name, err := syscall.BytePtrFromString(appName)
@@ -1027,7 +1027,7 @@ func main() {
 	// Losing a taxi diagram must never cost the flight instruments.
 	if err := sc.defineFacilities(); err != nil {
 		fmt.Fprintln(os.Stderr, "airport data unavailable:", err)
-		sc.facDefs = nil
+		sc.facDef = nil
 	}
 	if err := sc.request(); err != nil {
 		fmt.Fprintln(os.Stderr, "\n"+err.Error())
@@ -1122,7 +1122,7 @@ func main() {
 	// only the HTTP listener is conditional, because -dump/-watch/-airport are
 	// diagnostics that should not open a port.
 	var oneShot chan facilityResult
-	if len(sc.facDefs) > 0 {
+	if sc.facDef != nil {
 		sc.fac = newFacilityService()
 		if *airport != "" {
 			oneShot = make(chan facilityResult, 1)
@@ -1340,13 +1340,15 @@ func pause() {
 //
 //  2. SIMCONNECT_FACILITY_DATA_TYPE AND THE RECV IDs. Both are enums whose
 //     numeric values differ across SDK versions and neither can be checked from
-//     here. Rather than hard-code them, this uses ONE FACILITY DEFINITION PER
-//     BLOCK TYPE — eight definitions, eight requests — so the request ID says
-//     which block a record belongs to and the Type field is never consulted.
-//     The recv IDs are likewise learned at runtime by shape: a message carrying
-//     an outstanding facility request ID at offset 12 is facility data, and one
-//     whose whole size is 16 bytes is the END marker. The observed values are
-//     printed once, so they stop being a mystery after the first run.
+//     here. Neither is hard-coded. The recv IDs are learned at runtime by shape:
+//     a message carrying the outstanding facility request ID at offset 12 is
+//     facility data, and one whose whole size is 16 bytes is the END marker.
+//     The Type field is used only as an OPAQUE GROUP KEY — records sharing a
+//     Type are the same block, whatever that number means — and which block it
+//     is comes from evidence this file can check: the record's own length
+//     against the declared layout, and the list size against the count the
+//     AIRPORT record declared. The observed values are printed once and carried
+//     in `?raw=1`, so they stop being a mystery after the first run.
 //
 //  3. THE TAXI FRAME. TAXI_POINT positions arrive as BIAS_X / BIAS_Z metres from
 //     the airport reference; which way Z points is exactly the class of thing
@@ -1374,14 +1376,17 @@ const (
 	// understand rather than drawing pavement it has guessed at.
 	facilitySchema = 1
 
-	bridgeVersion = "g1000-bridge 0.4.0"
+	// Bumped for the single-definition airport request. A cached document records
+	// which bridge produced it, and documents from 0.4.0 were extracted by the
+	// per-block request that the simulator refused outright.
+	bridgeVersion = "g1000-bridge 0.4.1"
 
 	// Request IDs. 1 is own-aircraft and 200–207 is the traffic ring, so these
-	// start well clear of both; they are never reused within a session, because
-	// re-issuing a live ID is what raised DUPLICATE_ID before.
+	// start well clear of both. One per airport now, never reused within a
+	// session, because re-issuing a live ID is what raised DUPLICATE_ID before.
 	facilityRequestBase = 300
 
-	// Definition IDs. 1 is telemetry, 2 is traffic.
+	// The one facility definition ID. 1 is telemetry, 2 is traffic.
 	facilityDefineBase = 10
 
 	// SIMCONNECT_RECV_FACILITY_DATA: SIMCONNECT_RECV (dwSize, dwVersion, dwID =
@@ -1406,20 +1411,31 @@ const (
 )
 
 // ---------------------------------------------------------------------------
-// The facility definitions
+// The facility definition
 //
-// SimConnect builds a definition from a stream of tokens — "OPEN AIRPORT", the
-// field names, "OPEN RUNWAY", its field names, "CLOSE RUNWAY", "CLOSE AIRPORT" —
-// and returns one message per record with the fields packed in the order they
-// were added.
+// SimConnect builds a definition from a stream of tokens and returns one message
+// per record, with that record's fields packed in the order they were added.
 //
-// Two rules shape the tables below and both are defensive:
+// ONE DEFINITION, ONE REQUEST. This is not a preference; it is what the API
+// accepts. The SDK page for SimConnect_AddToFacilityDefinition builds the parent
+// and every child into a single definition and makes a single request:
 //
-//   - ONE CHILD BLOCK PER DEFINITION. Eight definitions instead of one means the
-//     request ID identifies the block, so SIMCONNECT_FACILITY_DATA_TYPE — an
-//     enum this file cannot verify — is never needed. It also isolates failure:
-//     if TAXI_PARKING has a bad field name, parking is lost and the runways,
-//     frequencies and taxiways are not.
+//	AddToFacilityDefinition(h, DEF, "OPEN AIRPORT");
+//	AddToFacilityDefinition(h, DEF, "A");            // airport fields
+//	AddToFacilityDefinition(h, DEF, "OPEN RUNWAY");
+//	AddToFacilityDefinition(h, DEF, "a");            // runway fields
+//	AddToFacilityDefinition(h, DEF, "CLOSE RUNWAY");
+//	AddToFacilityDefinition(h, DEF, "CLOSE AIRPORT");
+//	RequestFacilityData(h, DEF, 123, "LFPG");        // ONE request
+//
+// and states the rule this file previously broke: "For every member that you
+// open you must have a corresponding close, otherwise you will have an error."
+// An earlier version registered one definition per child block and issued one
+// request per block. Against a live simulator every child request was refused
+// with an exception while the parent-only one was accepted — the shape below is
+// the fix, diagnosed at K3CK.
+//
+// The other rule shaping the tables is defensive:
 //
 //   - WIDEST FIELDS FIRST, STRINGS LAST. Ordering doubles, then floats and ints,
 //     then char arrays makes a tightly packed layout and a naturally aligned one
@@ -1427,6 +1443,15 @@ const (
 //     one field whose width is a guess — the trailing string — where a wrong
 //     guess can be corrected from the record's own length instead of shifting
 //     everything after it.
+//
+// One definition means a bad field name can no longer be isolated by failing its
+// block's request, because there is no longer a request per block. The isolation
+// that remains is per FIELD and it is the one that matters: SimConnect rejects
+// the offending token alone, facilityException switches that field off by name,
+// and every other field in every block still decodes. Those rejections arrive
+// before any facility record does — the definition is built at startup, the
+// simulator queues its complaints in order, and the dispatch loop drains them
+// before the first RequestFacilityData is answered.
 //
 // Only fields the two features actually need are requested. Every extra field is
 // another name that can be wrong.
@@ -1456,29 +1481,40 @@ func fld(name string, kind fieldKind, size int) *facField {
 	return &facField{name: name, kind: kind, size: size}
 }
 
+// facilityDefinition is the single definition: the AIRPORT parent, its own
+// scalars, and every child block nested inside it.
 type facilityDefinition struct {
 	id uint32 // SimConnect definition ID, assigned in defineFacilities
 
-	// The child block, or "" for the definition that fetches the airport's own
-	// scalars and nothing else.
-	block string
+	root      []*facField
+	rootIndex map[string]int
 
-	root   []*facField
-	fields []*facField
-
-	rootIndex  map[string]int
-	childIndex map[string]int
+	// In the order they are opened, which is the order the SDK returns them.
+	children []*facilityChild
 }
 
-func (d *facilityDefinition) label() string {
-	if d.block == "" {
+// facilityChild is one OPEN <BLOCK> … CLOSE <BLOCK> group inside that
+// definition.
+type facilityChild struct {
+	block  string
+	fields []*facField
+	index  map[string]int
+
+	// The AIRPORT-root field that declares how many of these the airport has.
+	// It is what separates two blocks of identical record width — TAXI_PARKING
+	// and TAXI_PATH are both 28 bytes — see facilityExtraction.assign.
+	countField string
+}
+
+func blockLabel(block string) string {
+	if block == "" {
 		return "AIRPORT"
 	}
-	return "AIRPORT/" + d.block
+	return "AIRPORT/" + block
 }
 
-// The airport's own scalars. Requested by a definition of their own so that the
-// record can never be confused with a child block.
+// The airport's own scalars, which arrive as the one record whose
+// ParentUniqueRequestId is zero.
 func airportFields() []*facField {
 	return []*facField{
 		fld("LATITUDE", fF64, 8),
@@ -1505,20 +1541,9 @@ func airportFields() []*facField {
 	}
 }
 
-// Every child definition still has to open an AIRPORT block to hang the child
-// off. One field is asked for, not none: an empty block may not be legal, and a
-// root record has to be distinguishable from a child record by something. It is
-// distinguished by ParentUniqueRequestId == 0; LATITUDE is here so the record
-// has a body at all.
-func rootStub() []*facField {
-	return []*facField{fld("LATITUDE", fF64, 8)}
-}
-
-func buildFacilityDefinitions() []*facilityDefinition {
-	defs := []*facilityDefinition{
-		{block: "", root: airportFields()},
-
-		{block: "RUNWAY", root: rootStub(), fields: []*facField{
+func buildFacilityDefinition() *facilityDefinition {
+	d := &facilityDefinition{root: airportFields(), children: []*facilityChild{
+		{block: "RUNWAY", countField: "N_RUNWAYS", fields: []*facField{
 			fld("LATITUDE", fF64, 8), // runway CENTRE, not a threshold
 			fld("LONGITUDE", fF64, 8),
 			fld("ALTITUDE", fF64, 8),
@@ -1536,13 +1561,13 @@ func buildFacilityDefinitions() []*facilityDefinition {
 			fld("SECONDARY_ILS_ICAO", fStr, 8),
 		}},
 
-		{block: "FREQUENCY", root: rootStub(), fields: []*facField{
+		{block: "FREQUENCY", countField: "N_FREQUENCIES", fields: []*facField{
 			fld("FREQUENCY", fI32, 4), // Hz
 			fld("TYPE", fI32, 4),
 			fld("NAME", fStr, 64),
 		}},
 
-		{block: "HELIPAD", root: rootStub(), fields: []*facField{
+		{block: "HELIPAD", countField: "N_HELIPADS", fields: []*facField{
 			fld("LATITUDE", fF64, 8),
 			fld("LONGITUDE", fF64, 8),
 			fld("ALTITUDE", fF64, 8),
@@ -1553,14 +1578,14 @@ func buildFacilityDefinitions() []*facilityDefinition {
 			fld("TYPE", fI32, 4),
 		}},
 
-		{block: "TAXI_POINT", root: rootStub(), fields: []*facField{
+		{block: "TAXI_POINT", countField: "N_TAXI_POINTS", fields: []*facField{
 			fld("BIAS_X", fF32, 4), // metres from the airport reference
 			fld("BIAS_Z", fF32, 4),
 			fld("TYPE", fI32, 4),
 			fld("ORIENTATION", fI32, 4),
 		}},
 
-		{block: "TAXI_PARKING", root: rootStub(), fields: []*facField{
+		{block: "TAXI_PARKING", countField: "N_TAXI_PARKINGS", fields: []*facField{
 			fld("BIAS_X", fF32, 4),
 			fld("BIAS_Z", fF32, 4),
 			fld("HEADING", fF32, 4),
@@ -1570,7 +1595,7 @@ func buildFacilityDefinitions() []*facilityDefinition {
 			fld("NUMBER", fI32, 4),
 		}},
 
-		{block: "TAXI_PATH", root: rootStub(), fields: []*facField{
+		{block: "TAXI_PATH", countField: "N_TAXI_PATHS", fields: []*facField{
 			fld("WIDTH", fF32, 4),
 			fld("TYPE", fI32, 4),
 			fld("START", fI32, 4),
@@ -1585,17 +1610,17 @@ func buildFacilityDefinitions() []*facilityDefinition {
 			// pavement surface is a RUNWAY property, not a path one.
 		}},
 
-		{block: "TAXI_NAME", root: rootStub(), fields: []*facField{
+		{block: "TAXI_NAME", countField: "N_TAXI_NAMES", fields: []*facField{
 			// The only field in the block, so its declared width does not have to
 			// be right: a lone trailing string is resized from the record length.
 			fld("NAME", fStr, 32),
 		}},
+	}}
+	d.rootIndex = indexFields(d.root)
+	for _, c := range d.children {
+		c.index = indexFields(c.fields)
 	}
-	for _, d := range defs {
-		d.rootIndex = indexFields(d.root)
-		d.childIndex = indexFields(d.fields)
-	}
-	return defs
+	return d
 }
 
 func indexFields(fs []*facField) map[string]int {
@@ -1658,11 +1683,15 @@ func (sc *simConnect) facilityException(sendID, code uint32) string {
 		return fmt.Sprintf("\n  → facility field %q switched off for this session; "+
 			"every other field still decodes", info.field.name)
 	case info.request != 0 && sc.fac != nil:
-		name := sc.fac.failBlock(info.request, exceptionName(code))
-		if name == "" {
+		// There is one request per airport now, so a refused request is the whole
+		// airport and there is no sibling block left to isolate it from. Saying so
+		// plainly beats the old message, which implied the rest would still arrive.
+		icao := sc.fac.failRequest(info.request, exceptionName(code))
+		if icao == "" {
 			return ""
 		}
-		return fmt.Sprintf("\n  → airport block %s failed; the rest of the airport is unaffected", name)
+		return fmt.Sprintf("\n  → the %s request failed; no airport will be served for it. "+
+			"Telemetry is unaffected", icao)
 	}
 	return ""
 }
@@ -1672,54 +1701,64 @@ func (sc *simConnect) defineFacilities() error {
 		return errors.New("this SimConnect.dll has no Facility Data API — " +
 			"it predates MSFS. Telemetry is unaffected")
 	}
-	for i, d := range sc.facDefs {
-		d.id = uint32(facilityDefineBase + i)
-		add := func(token string, f *facField) error {
-			name, err := syscall.BytePtrFromString(token)
-			if err != nil {
-				return err
-			}
-			r, _, _ := sc.addToFacilityDefinition.Call(
-				sc.handle, uintptr(d.id), uintptr(unsafe.Pointer(name)),
-			)
-			if int32(r) < 0 {
-				return fmt.Errorf("AddToFacilityDefinition(%s, %q) failed (0x%X)",
-					d.label(), token, uint32(r))
-			}
-			sc.noteFacility(
-				fmt.Sprintf("AddToFacilityDefinition(%s, %q)", d.label(), token),
-				facilitySend{field: f})
-			return nil
-		}
-		if err := add("OPEN AIRPORT", nil); err != nil {
+	d := sc.facDef
+	if d == nil {
+		return errors.New("no facility definition")
+	}
+	d.id = facilityDefineBase
+
+	// scope names the block a token belongs to, purely so an exception can be
+	// read without counting lines.
+	scope := "AIRPORT"
+	add := func(token string, f *facField) error {
+		name, err := syscall.BytePtrFromString(token)
+		if err != nil {
 			return err
 		}
-		for _, f := range d.root {
+		r, _, _ := sc.addToFacilityDefinition.Call(
+			sc.handle, uintptr(d.id), uintptr(unsafe.Pointer(name)),
+		)
+		if int32(r) < 0 {
+			return fmt.Errorf("AddToFacilityDefinition(%s, %q) failed (0x%X)",
+				scope, token, uint32(r))
+		}
+		sc.noteFacility(
+			fmt.Sprintf("AddToFacilityDefinition(%s, %q)", scope, token),
+			facilitySend{field: f})
+		return nil
+	}
+
+	// The shape the SDK documents: open the parent, add its fields, then open,
+	// fill and close each child in turn, and close the parent last. Every OPEN
+	// has its matching CLOSE — the SDK says an unbalanced definition is an error.
+	if err := add("OPEN AIRPORT", nil); err != nil {
+		return err
+	}
+	for _, f := range d.root {
+		if err := add(f.name, f); err != nil {
+			return err
+		}
+	}
+	for _, c := range d.children {
+		scope = blockLabel(c.block)
+		if err := add("OPEN "+c.block, nil); err != nil {
+			return err
+		}
+		for _, f := range c.fields {
 			if err := add(f.name, f); err != nil {
 				return err
 			}
 		}
-		if d.block != "" {
-			if err := add("OPEN "+d.block, nil); err != nil {
-				return err
-			}
-			for _, f := range d.fields {
-				if err := add(f.name, f); err != nil {
-					return err
-				}
-			}
-			if err := add("CLOSE "+d.block, nil); err != nil {
-				return err
-			}
-		}
-		if err := add("CLOSE AIRPORT", nil); err != nil {
+		if err := add("CLOSE "+c.block, nil); err != nil {
 			return err
 		}
 	}
-	return nil
+	scope = "AIRPORT"
+	return add("CLOSE AIRPORT", nil)
 }
 
-// requestFacility asks for one block of one airport.
+// requestFacility asks for one airport — the parent and every child block, in
+// the one request the API expects.
 //
 // The region argument is left empty, which asks SimConnect to match on ICAO
 // alone. Idents repeat worldwide, so the region that comes back in the AIRPORT
@@ -1762,7 +1801,7 @@ func (sc *simConnect) stepFacility(now time.Time) {
 	}
 	if f.active != nil {
 		switch {
-		case f.active.complete():
+		case f.active.done:
 			f.finish(false)
 		case now.Sub(f.active.started) > facilityTimeout:
 			f.finish(true)
@@ -1813,63 +1852,110 @@ func (r facRecord) text(idx map[string]int, name string) string {
 	return r.s[i]
 }
 
+// facilityBlock is one block's worth of an airport: the AIRPORT record itself,
+// or every record of one child block.
 type facilityBlock struct {
-	def     *facilityDefinition
-	request uint32
-	root    []facRecord
+	block  string // "" for the airport's own record
+	fields []*facField
+	index  map[string]int
+
+	// The AIRPORT-root field declaring how many of these there should be; "" for
+	// the root block itself.
+	countField string
+
 	records []facRecord
-	done    bool
-	failed  string
+
 	// One warning per distinct problem, not one per record: a wrong layout
 	// produces thousands of identical complaints otherwise.
 	noted map[string]bool
 	warns []string
-	// The SIMCONNECT_FACILITY_DATA_TYPE the simulator actually used for this
-	// block. Never relied on — carried so that the enum stops being a guess after
-	// the first `?raw=1`.
-	simType uint32
+
+	// The SIMCONNECT_FACILITY_DATA_TYPE the simulator used for this block, and
+	// whether a Type has claimed it. The number is never read as a known enum
+	// value — see assign — only used as a group key and reported, so the enum
+	// stops being a guess after the first `?raw=1`.
+	simType    uint32
+	simTypeSet bool
 }
+
+func (b *facilityBlock) label() string { return blockLabel(b.block) }
 
 func (b *facilityBlock) note(problem string) {
 	if b.noted[problem] {
 		return
 	}
 	b.noted[problem] = true
-	b.warns = append(b.warns, b.def.label()+": "+problem)
+	b.warns = append(b.warns, b.label()+": "+problem)
 }
 
 type facilityExtraction struct {
 	job     *facilityJob
 	icao    string
 	started time.Time
-	blocks  map[uint32]*facilityBlock
-	order   []*facilityBlock
+
+	def     *facilityDefinition
+	request uint32
+
+	// One stream, one definition: the airport record and every child record
+	// arrive under the single request above and are terminated by a single END.
+	root     *facilityBlock
+	children []*facilityBlock
+	byType   map[uint32]*facilityBlock
+
+	done   bool
+	failed string
+
+	// Warnings about the stream itself rather than about one block's layout.
+	noted map[string]bool
+	warns []string
 }
 
-func (e *facilityExtraction) complete() bool {
-	for _, b := range e.order {
-		if !b.done {
-			return false
-		}
+func (e *facilityExtraction) note(problem string) {
+	if e.noted[problem] {
+		return
 	}
-	return true
+	e.noted[problem] = true
+	e.warns = append(e.warns, "AIRPORT: "+problem)
+}
+
+// allBlocks is the root followed by the children in definition order, which is
+// the order everything downstream reports them in.
+func (e *facilityExtraction) allBlocks() []*facilityBlock {
+	return append([]*facilityBlock{e.root}, e.children...)
 }
 
 func (e *facilityExtraction) block(name string) *facilityBlock {
-	for _, b := range e.order {
-		if b.def.block == name {
+	if name == "" {
+		return e.root
+	}
+	for _, b := range e.children {
+		if b.block == name {
 			return b
 		}
 	}
 	return nil
 }
 
+// declared returns what the AIRPORT record said the count of some child block
+// is, or -1 if that record has not arrived or the field was refused. The airport
+// is the parent of every child, so it always arrives first.
+func (e *facilityExtraction) declared(field string) int {
+	if field == "" || len(e.root.records) == 0 {
+		return -1
+	}
+	v := e.root.records[0].num(e.root.index, field)
+	if math.IsNaN(v) {
+		return -1
+	}
+	return int(v)
+}
+
 // anyRecords reports whether the simulator said anything at all about this
 // ident. Nothing at all, at the deadline, means the scenery does not have the
 // airport — which is a 404, not a timeout.
 func (e *facilityExtraction) anyRecords() bool {
-	for _, b := range e.order {
-		if len(b.root) > 0 || len(b.records) > 0 {
+	for _, b := range e.allBlocks() {
+		if len(b.records) > 0 {
 			return true
 		}
 	}
@@ -1877,41 +1963,50 @@ func (e *facilityExtraction) anyRecords() bool {
 }
 
 func (f *facilityService) begin(sc *simConnect, job *facilityJob) {
+	d := sc.facDef
+	f.requestSeq++
 	ex := &facilityExtraction{
 		job:     job,
 		icao:    job.icao,
 		started: time.Now(),
-		blocks:  map[uint32]*facilityBlock{},
+		def:     d,
+		request: uint32(facilityRequestBase) + f.requestSeq,
+		root: &facilityBlock{
+			fields: d.root, index: d.rootIndex, noted: map[string]bool{},
+		},
+		byType: map[uint32]*facilityBlock{},
+		noted:  map[string]bool{},
 	}
-	for _, d := range sc.facDefs {
-		f.requestSeq++
-		req := uint32(facilityRequestBase) + f.requestSeq
-		b := &facilityBlock{def: d, request: req, noted: map[string]bool{}}
-		if err := sc.requestFacility(d.id, req, job.icao); err != nil {
-			b.done, b.failed = true, err.Error()
-		}
-		ex.blocks[req] = b
-		ex.order = append(ex.order, b)
+	for _, c := range d.children {
+		ex.children = append(ex.children, &facilityBlock{
+			block: c.block, fields: c.fields, index: c.index,
+			countField: c.countField, noted: map[string]bool{},
+		})
+	}
+	// ONE request for the whole airport. The parent and every child come back on
+	// this one ID, terminated by one END.
+	if err := sc.requestFacility(d.id, ex.request, job.icao); err != nil {
+		ex.done, ex.failed = true, err.Error()
 	}
 	f.active = ex
 	fmt.Printf("  airport %s: asking the simulator\n", job.icao)
 }
 
-// failBlock marks the block behind a request ID as failed, from the exception
-// handler. Returns the block's label, or "" if the request is not ours.
-func (f *facilityService) failBlock(request uint32, why string) string {
+// failRequest marks the extraction behind a request ID as failed, from the
+// exception handler. Returns the ident, or "" if the request is not ours.
+//
+// There is nothing left to isolate here: with one definition and one request, a
+// refusal means no airport at all, and the caller says so rather than implying
+// some of it survived.
+func (f *facilityService) failRequest(request uint32, why string) string {
 	ex := f.active
-	if ex == nil {
+	if ex == nil || ex.request != request {
 		return ""
 	}
-	b, ok := ex.blocks[request]
-	if !ok {
-		return ""
+	if !ex.done {
+		ex.done, ex.failed = true, why
 	}
-	if !b.done {
-		b.done, b.failed = true, why
-	}
-	return b.def.label()
+	return ex.icao
 }
 
 // consume takes one dispatched message that is not own-aircraft data, traffic,
@@ -1921,7 +2016,7 @@ func (f *facilityService) failBlock(request uint32, why string) string {
 // that enum's numeric values differ across SDK versions and cannot be checked
 // from here. Both facility messages carry a request ID as their first field
 // after the common header, and this bridge's facility request IDs start at 301
-// and are never reused — so a message whose word at offset 12 matches an
+// and are never reused — so a message whose word at offset 12 matches the
 // outstanding facility request is facility data and nothing else can be. The
 // END marker is the only one that is exactly 16 bytes long.
 func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
@@ -1929,9 +2024,7 @@ func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
 	if ex == nil || size < facilityEndSize {
 		return
 	}
-	request := *(*uint32)(unsafe.Add(base, 12))
-	blk, ok := ex.blocks[request]
-	if !ok {
+	if *(*uint32)(unsafe.Add(base, 12)) != ex.request {
 		return
 	}
 
@@ -1940,7 +2033,8 @@ func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
 			f.recvEnd = recvID
 			fmt.Printf("  facility END messages arrive as SIMCONNECT_RECV_ID %d\n", recvID)
 		}
-		blk.done = true
+		// One definition, one request, one END: the airport is finished here.
+		ex.done = true
 		return
 	}
 	if size < facilityDataHead {
@@ -1950,29 +2044,139 @@ func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
 		f.recvData = recvID
 		fmt.Printf("  facility DATA messages arrive as SIMCONNECT_RECV_ID %d\n", recvID)
 	}
-	if blk.done {
+	if ex.done {
 		return // a straggler after END; never appended, so a record cannot arrive twice
 	}
 
+	// SIMCONNECT_RECV_FACILITY_DATA, after the 12-byte common header:
+	// UserRequestId(12), UniqueRequestId(16), ParentUniqueRequestId(20),
+	// Type(24), IsListItem(28), ItemIndex(32), ListSize(36).
+	//
 	// ParentUniqueRequestId is 0 only for the root of the tree, which is the
-	// AIRPORT block this definition opened. Everything else is the one child
-	// block this definition declared — which is why there is one definition per
-	// block type and why the Type enum is never consulted.
+	// AIRPORT node — so that one word separates the airport's own record from
+	// every child record, with no enum involved.
 	parent := *(*uint32)(unsafe.Add(base, 20))
-	blk.simType = *(*uint32)(unsafe.Add(base, 24))
+	simType := *(*uint32)(unsafe.Add(base, 24))
+	listSize := *(*uint32)(unsafe.Add(base, 36))
+	payload := int(size) - facilityDataHead
 
-	fields, into := blk.def.fields, &blk.records
-	if parent == 0 || blk.def.block == "" {
-		fields, into = blk.def.root, &blk.root
+	blk := ex.root
+	switch {
+	case parent == 0:
+		blk.simType, blk.simTypeSet = simType, true
+
+	case len(ex.root.records) == 0 && layoutFit(ex.root.fields, payload) == 2 &&
+		!ex.childFitsExactly(payload):
+		// The airport's own record, arriving with a parent link this file did not
+		// expect. Its width is independent evidence and no child block shares it,
+		// so the record is claimed rather than dropped: losing the root loses the
+		// whole airport, because every coordinate in the document — every taxi
+		// point, every stand — is measured from the reference it carries.
+		ex.note("the AIRPORT record arrived with a non-zero ParentUniqueRequestId " +
+			"and was identified by its width instead")
+		blk.simType, blk.simTypeSet = simType, true
+
+	default:
+		if blk = ex.assign(simType, payload, listSize); blk == nil {
+			return
+		}
 	}
-	rec, problem, ok := decodeRecord(unsafe.Add(base, facilityDataHead), int(size)-facilityDataHead, fields)
+
+	rec, problem, ok := decodeRecord(unsafe.Add(base, facilityDataHead), payload, blk.fields)
 	if problem != "" {
 		blk.note(problem)
 	}
 	if !ok {
 		return
 	}
-	*into = append(*into, rec)
+	blk.records = append(blk.records, rec)
+}
+
+// childFitsExactly reports whether any unclaimed child block has exactly this
+// record width, which is the test that keeps the root fallback above from
+// stealing a child's records.
+func (e *facilityExtraction) childFitsExactly(payload int) bool {
+	for _, b := range e.children {
+		if !b.simTypeSet && layoutFit(b.fields, payload) == 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// assign decides which child block a record belongs to.
+//
+// With one definition there is no longer a request ID per block, so the record
+// has to identify itself, and the only header field that could is
+// SIMCONNECT_FACILITY_DATA_TYPE — an enum whose numeric values differ across SDK
+// versions and cannot be checked from this machine. So the value is used ONLY AS
+// AN OPAQUE GROUP KEY: two records sharing a Type are the same block, whatever
+// that number means. Which block it is comes from evidence that can be checked:
+//
+//  1. the record's own length must fit the block's live layout, exactly if
+//     possible and otherwise only by a trailing string of a different width;
+//  2. ListSize should equal the count the AIRPORT record declared for that
+//     block, which is what separates TAXI_PARKING from TAXI_PATH — both are 28
+//     bytes wide;
+//  3. failing a unique answer, definition order, since the SDK returns the tree
+//     in the order the definition declared it.
+//
+// A block is claimed by at most one Type, so a wrong guess cannot go on to
+// swallow the block it was confused with, and build()'s comparison against the
+// declared counts marks the document incomplete if any of this went wrong.
+func (e *facilityExtraction) assign(simType uint32, payload int, listSize uint32) *facilityBlock {
+	if b, ok := e.byType[simType]; ok {
+		return b
+	}
+
+	best := 0
+	var fits []*facilityBlock
+	for _, b := range e.children {
+		if b.simTypeSet {
+			continue // already claimed by another Type
+		}
+		switch q := layoutFit(b.fields, payload); {
+		case q > best:
+			best, fits = q, []*facilityBlock{b}
+		case q == best && q > 0:
+			fits = append(fits, b)
+		}
+	}
+	if len(fits) == 0 {
+		e.note(fmt.Sprintf("a %d-byte child record (SIMCONNECT_FACILITY_DATA_TYPE %d) fits no "+
+			"unclaimed block and was dropped — a field name or width in the table is wrong",
+			payload, simType))
+		return nil
+	}
+
+	choice := fits[0] // definition order
+	if len(fits) > 1 {
+		var byCount *facilityBlock
+		hits := 0
+		for _, b := range fits {
+			if listSize != 0 && e.declared(b.countField) == int(listSize) {
+				byCount, hits = b, hits+1
+			}
+		}
+		switch {
+		case hits == 1:
+			choice = byCount
+		default:
+			// Neither width nor count decided it. Definition order is the tie-break,
+			// and it is said out loud rather than assumed silently.
+			names := make([]string, 0, len(fits))
+			for _, b := range fits {
+				names = append(names, b.label())
+			}
+			e.note(fmt.Sprintf("%s have the same record width and the declared counts did not "+
+				"separate them; SIMCONNECT_FACILITY_DATA_TYPE %d was read as %s, in definition "+
+				"order — check the counts before trusting it",
+				strings.Join(names, " and "), simType, choice.label()))
+		}
+	}
+	choice.simType, choice.simTypeSet = simType, true
+	e.byType[simType] = choice
+	return choice
 }
 
 // decodeRecord unpacks one record against a field layout.
@@ -1987,12 +2191,7 @@ func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
 // decoding a shifted record produces coordinates that look plausible and are
 // wrong, which is the worst outcome available.
 func decodeRecord(base unsafe.Pointer, payload int, fs []*facField) (facRecord, string, bool) {
-	live := make([]*facField, 0, len(fs))
-	for _, f := range fs {
-		if !f.rejected {
-			live = append(live, f)
-		}
-	}
+	live := liveFields(fs)
 	sizes := make([]int, len(live))
 	want := 0
 	for i, f := range live {
@@ -2043,6 +2242,45 @@ func decodeRecord(base unsafe.Pointer, payload int, fs []*facField) (facRecord, 
 	return rec, problem, true
 }
 
+// liveFields drops the fields SimConnect refused to define. It does not send a
+// field it rejected, so those are absent from the wire as well as from the
+// decode, and every length computed here has to agree with that.
+func liveFields(fs []*facField) []*facField {
+	live := make([]*facField, 0, len(fs))
+	for _, f := range fs {
+		if !f.rejected {
+			live = append(live, f)
+		}
+	}
+	return live
+}
+
+// layoutFit scores a record length against a field layout: 2 for an exact
+// match, 1 for one explainable by the trailing string having a different width
+// than declared, 0 for no. Same rule decodeRecord applies, so a record assign()
+// hands to a block is one decodeRecord will accept.
+//
+// The two grades matter: TAXI_NAME is a lone string and would otherwise fit any
+// length at all, and would then claim the first block whose width was wrong.
+// Ranking exact matches first stops it.
+func layoutFit(fs []*facField, payload int) int {
+	live := liveFields(fs)
+	if len(live) == 0 || payload <= 0 {
+		return 0
+	}
+	want := 0
+	for _, f := range live {
+		want += f.size
+	}
+	if payload == want {
+		return 2
+	}
+	if last := live[len(live)-1]; last.kind == fStr && payload > want-last.size {
+		return 1
+	}
+	return 0
+}
+
 func cstring(base unsafe.Pointer, off, size int) string {
 	if size <= 0 {
 		return ""
@@ -2088,13 +2326,13 @@ func (f *facilityService) finish(timedOut bool) {
 
 	doc, raw := ex.build()
 	if doc == nil {
-		// The airport block itself failed — a rejected request, not a missing
-		// airport. Saying "not found" would send the owner looking at the scenery
-		// instead of at the message the simulator actually sent.
-		if b := ex.block(""); b != nil && b.failed != "" {
-			fmt.Printf("  airport %s: the AIRPORT request failed — %s\n", ex.icao, b.failed)
+		// The request itself failed — a refusal, not a missing airport. Saying
+		// "not found" would send the owner looking at the scenery instead of at
+		// the message the simulator actually sent.
+		if ex.failed != "" {
+			fmt.Printf("  airport %s: the AIRPORT request failed — %s\n", ex.icao, ex.failed)
 			reply(facilityResult{status: http.StatusServiceUnavailable,
-				err: fmt.Errorf("the simulator refused the airport request: %s", b.failed)})
+				err: fmt.Errorf("the simulator refused the airport request: %s", ex.failed)})
 			return
 		}
 		f.recordMiss(ex.icao)
@@ -2332,12 +2570,11 @@ func metresPerDegree(latDeg float64) (perLat, perLon float64) {
 func round7(v float64) float64 { return math.Round(v*1e7) / 1e7 }
 
 func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
-	airportBlk := e.block("")
-	if airportBlk == nil || len(airportBlk.root) == 0 {
+	if len(e.root.records) == 0 {
 		return nil, nil
 	}
-	ai := airportBlk.def.rootIndex
-	a := airportBlk.root[0]
+	ai := e.root.index
+	a := e.root.records[0]
 
 	refLat := a.val(ai, "LATITUDE")
 	refLon := a.val(ai, "LONGITUDE")
@@ -2367,22 +2604,27 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 	warn := func(format string, args ...any) {
 		doc.Warnings = append(doc.Warnings, fmt.Sprintf(format, args...))
 	}
-	for _, b := range e.order {
-		if b.failed != "" {
-			warn("%s: %s", b.def.label(), b.failed)
-		}
+	if e.failed != "" {
+		warn("AIRPORT: %s", e.failed)
+	}
+	doc.Warnings = append(doc.Warnings, e.warns...)
+	for _, b := range e.allBlocks() {
 		doc.Warnings = append(doc.Warnings, b.warns...)
 	}
 	// A field the simulator refused is missing from every record of its block, and
 	// the app has to be told rather than left to wonder why a value is zero.
-	// Deduplicated by name, because the AIRPORT root stub is repeated in every
-	// definition.
-	rejected := map[string]bool{}
-	for _, b := range e.order {
-		for _, f := range append(append([]*facField{}, b.def.root...), b.def.fields...) {
-			if f.rejected && !rejected[f.name] {
-				rejected[f.name] = true
-				warn("field %s was rejected by SimConnect and is missing from every record", f.name)
+	// Named by block, because LATITUDE appears in three of them and only the one
+	// that was refused is affected.
+	for _, f := range e.def.root {
+		if f.rejected {
+			warn("field AIRPORT.%s was rejected by SimConnect and is missing from every record", f.name)
+		}
+	}
+	for _, c := range e.def.children {
+		for _, f := range c.fields {
+			if f.rejected {
+				warn("field %s.%s was rejected by SimConnect and is missing from every record",
+					blockLabel(c.block), f.name)
 			}
 		}
 	}
@@ -2411,7 +2653,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 
 	// --- Frequencies -------------------------------------------------------
 	if b := e.block("FREQUENCY"); b != nil {
-		fi := b.def.childIndex
+		fi := b.index
 		for _, r := range b.records {
 			t := r.int(fi, "TYPE")
 			doc.Frequencies = append(doc.Frequencies, freqDoc{
@@ -2427,7 +2669,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 
 	// --- Runways -----------------------------------------------------------
 	if b := e.block("RUNWAY"); b != nil {
-		ri := b.def.childIndex
+		ri := b.index
 		radiansLooking := len(b.records) > 1
 		for _, r := range b.records {
 			lat, lon := r.val(ri, "LATITUDE"), r.val(ri, "LONGITUDE")
@@ -2488,7 +2730,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 
 	// --- Helipads ----------------------------------------------------------
 	if b := e.block("HELIPAD"); b != nil {
-		hi := b.def.childIndex
+		hi := b.index
 		for _, r := range b.records {
 			t := r.int(hi, "TYPE")
 			s := r.int(hi, "SURFACE")
@@ -2512,7 +2754,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 
 	var names []string
 	if namesBlk != nil {
-		ni := namesBlk.def.childIndex
+		ni := namesBlk.index
 		for _, r := range namesBlk.records {
 			names = append(names, r.text(ni, "NAME"))
 		}
@@ -2521,7 +2763,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 	var localPoints []localPoint
 	var points [][2]float64
 	if pointsBlk != nil {
-		pi := pointsBlk.def.childIndex
+		pi := pointsBlk.index
 		for _, r := range pointsBlk.records {
 			east, north := r.val(pi, "BIAS_X"), r.val(pi, "BIAS_Z")
 			localPoints = append(localPoints, localPoint{east, north})
@@ -2532,7 +2774,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 
 	var parkings []parkingDoc
 	if parkBlk != nil {
-		qi := parkBlk.def.childIndex
+		qi := parkBlk.index
 		for _, r := range parkBlk.records {
 			lat, lon := local(r.val(qi, "BIAS_X"), r.val(qi, "BIAS_Z"))
 			t := r.int(qi, "TYPE")
@@ -2557,7 +2799,7 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 	var paths []pathDoc
 	parkingServedBy := make([]map[string]bool, len(parkings))
 	if pathsBlk != nil {
-		ti := pathsBlk.def.childIndex
+		ti := pathsBlk.index
 		droppedRange, droppedParking := 0, 0
 		parkingOffsetNoted := false
 		for _, r := range pathsBlk.records {
@@ -2709,6 +2951,21 @@ func (e *facilityExtraction) build() (*facilityDoc, *rawBlocks) {
 			warn("%d %s arrived but the airport declares %d", c.got, c.what, c.want)
 			doc.Complete = false
 		}
+	}
+
+	// The one ambiguity assign() cannot always settle from the record width alone:
+	// TAXI_PARKING and TAXI_PATH are both 28 bytes. If each block's record count
+	// matches the OTHER's declared count, that is what happened. Named explicitly,
+	// because the generic mismatch above reads as missing pavement rather than as
+	// two blocks read the wrong way round — and reported, never corrected, for the
+	// same reason checkTaxiFrame reports rather than flips an axis.
+	if parkBlk != nil && pathsBlk != nil && declared.TaxiParkings != declared.TaxiPaths &&
+		len(parkBlk.records) == declared.TaxiPaths &&
+		len(pathsBlk.records) == declared.TaxiParkings {
+		warn("TAXI_PARKING and TAXI_PATH have the same record width and appear to have been " +
+			"read the wrong way round: each block's record count matches the other's declared " +
+			"count. Do not draw this diagram")
+		doc.Complete = false
 	}
 
 	var raw *rawBlocks
@@ -2874,18 +3131,24 @@ func (e *facilityExtraction) rawBlocks() *rawBlocks {
 			"how a wrong field name, a wrong width or a mis-mapped enum is identified " +
 			"without a new bridge build.",
 	}
-	for _, b := range e.order {
-		fields := b.def.fields
+	for _, b := range e.allBlocks() {
+		fields := b.fields
 		records := b.records
-		if b.def.block == "" {
-			fields, records = b.def.root, b.root
-		}
 		rb := rawBlock{
-			Block:          b.def.label(),
+			Block:          b.label(),
 			SimConnectType: b.simType,
-			Failed:         b.failed,
 			Warnings:       b.warns,
 			Records:        [][]any{},
+		}
+		if b.block == "" {
+			// The one request covers every block, so a refusal belongs to the
+			// airport rather than to any one of them.
+			rb.Failed = e.failed
+			rb.Warnings = append(append([]string{}, e.warns...), rb.Warnings...)
+		}
+		if !b.simTypeSet {
+			rb.Warnings = append(rb.Warnings,
+				"no record ever arrived for this block, so its SIMCONNECT_FACILITY_DATA_TYPE is still unknown")
 		}
 		for _, f := range fields {
 			name := f.name

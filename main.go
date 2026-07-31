@@ -1425,7 +1425,7 @@ const (
 	// Bumped for the single-definition airport request. A cached document records
 	// which bridge produced it, and documents from 0.4.0 were extracted by the
 	// per-block request that the simulator refused outright.
-	bridgeVersion = "g1000-bridge 0.4.1"
+	bridgeVersion = "g1000-bridge 0.4.2"
 
 	// Request IDs. 1 is own-aircraft and 200–207 is the traffic ring, so these
 	// start well clear of both. One per airport now, never reused within a
@@ -1962,7 +1962,13 @@ type facilityExtraction struct {
 	// arrive under the single request above and are terminated by a single END.
 	root     *facilityBlock
 	children []*facilityBlock
-	byType   map[uint32]*facilityBlock
+	// Keyed on Type AND payload width, not Type alone. Type is the documented
+	// identifier, but it is read from a header offset this file cannot verify from
+	// the machine it is written on, and a Type that reads the same for every
+	// record would send the whole stream to whichever block the first one
+	// resolved to. Two records sharing a Type AND a width are the same block under
+	// either reading, so this key is right whether or not the offset is.
+	byShape map[shapeKey]*facilityBlock
 
 	done   bool
 	failed string
@@ -2134,9 +2140,9 @@ func (f *facilityService) begin(sc *simConnect, job *facilityJob) {
 		root: &facilityBlock{
 			fields: d.root, index: d.rootIndex, noted: map[string]bool{},
 		},
-		byType: map[uint32]*facilityBlock{},
-		noted:  map[string]bool{},
-		shapes: map[shapeKey]*facilityShape{},
+		byShape: map[shapeKey]*facilityBlock{},
+		noted:   map[string]bool{},
+		shapes:  map[shapeKey]*facilityShape{},
 	}
 	for _, c := range d.children {
 		ex.children = append(ex.children, &facilityBlock{
@@ -2237,7 +2243,7 @@ func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
 	// fallback says out loud that it was used.
 	blk := ex.root
 	switch {
-	case parent == 0:
+	case parent == 0 && ex.rootByParent(payload):
 		blk.simType, blk.simTypeSet = simType, true
 
 	case ex.rootByWidth(payload):
@@ -2253,6 +2259,12 @@ func (f *facilityService) consume(base unsafe.Pointer, recvID, size uint32) {
 		blk.simType, blk.simTypeSet = simType, true
 
 	default:
+		if parent == 0 {
+			ex.note("ParentUniqueRequestId read zero for more than one record, so offset 20 " +
+				"is not the parent link this build assumed. The AIRPORT record is the first " +
+				"one that fits its layout; everything after it is identified by width and " +
+				"Type instead (add ?raw=1 for the header as it actually arrived)")
+		}
 		if blk = ex.assign(simType, payload, listSize); blk == nil {
 			ex.unassigned++
 			return
@@ -2484,6 +2496,25 @@ func (e *facilityExtraction) countMatches(b *facilityBlock, listSize uint32) boo
 
 // rootByWidth claims the airport record when its width is unmistakable: exactly
 // the declared root layout, and no child block is that wide.
+// rootByParent is the documented identification — ParentUniqueRequestId is zero
+// only for the tree's root — and it is GUARDED, because the offset it is read
+// from cannot be verified from the machine this file is written on, and a wrong
+// offset reads zero for every record.
+//
+// Unguarded, that handed the entire stream to the AIRPORT block. KUES showed it
+// exactly: the airport itself decoded perfectly — name, position, elevation,
+// and every declared count — while five distinct child widths (80, 72, 16, 28
+// and 32 bytes) were all measured against the airport's own 160-byte layout and
+// skipped, so the document came back with 2 runways and 7 frequencies declared
+// and none delivered.
+//
+// The root is ONE record. A second record claiming to be it is evidence about
+// the offset, not about the record, so the claim is allowed once and only for a
+// width the airport layout can actually accept.
+func (e *facilityExtraction) rootByParent(payload int) bool {
+	return len(e.root.records) == 0 && layoutFit(e.root.fields, payload) > 0
+}
+
 func (e *facilityExtraction) rootByWidth(payload int) bool {
 	return len(e.root.records) == 0 && layoutFit(e.root.fields, payload) == 2 &&
 		!e.childFitsExactly(payload)
@@ -2538,7 +2569,8 @@ func (e *facilityExtraction) childFitsExactly(payload int) bool {
 // swallow the block it was confused with, and build()'s comparison against the
 // declared counts marks the document incomplete if any of this went wrong.
 func (e *facilityExtraction) assign(simType uint32, payload int, listSize uint32) *facilityBlock {
-	if b, ok := e.byType[simType]; ok {
+	key := shapeKey{simType: simType, payload: payload}
+	if b, ok := e.byShape[key]; ok {
 		return b
 	}
 
@@ -2573,6 +2605,18 @@ func (e *facilityExtraction) assign(simType uint32, payload int, listSize uint32
 		}
 	}
 	if len(fits) == 0 {
+		// Nothing UNCLAIMED fits. A block already claimed by another shape can still
+		// be the right answer two ways: a trailing string makes one block's records
+		// vary in width, and a Type that reads the same for every record makes every
+		// shape look new. Only an EXACT fit is allowed to reuse a claimed block —
+		// grade 1 is a wildcard, and admitting it here would let one block absorb
+		// the whole stream, which is the failure this whole function exists to stop.
+		for _, b := range e.children {
+			if b.simTypeSet && layoutFit(b.fields, payload) == 2 {
+				e.byShape[key] = b
+				return b
+			}
+		}
 		if len(absorbers) > 0 {
 			e.note(fmt.Sprintf("a %d-byte child record (SIMCONNECT_FACILITY_DATA_TYPE %d, "+
 				"ListSize %d) fits no unclaimed block exactly. %s could only have taken it by "+
@@ -2614,7 +2658,7 @@ func (e *facilityExtraction) assign(simType uint32, payload int, listSize uint32
 		}
 	}
 	choice.simType, choice.simTypeSet = simType, true
-	e.byType[simType] = choice
+	e.byShape[key] = choice
 	return choice
 }
 
